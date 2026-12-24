@@ -175,6 +175,15 @@ def validate_xgrammar_json_schema(schema: Any) -> None:
                 f"keyword(s) {', '.join(unsupported)} would be ignored",
             )
 
+        all_of = subschema.get("allOf")
+        if isinstance(all_of, list) and len(all_of) != 1:
+            # XGrammar compiles such a schema to "any JSON", dropping its siblings too.
+            _raise_unsupported(
+                "xgrammar",
+                f"{pointer}/allOf",
+                f"allOf must have exactly one branch, got {len(all_of)}",
+            )
+
         if _can_describe_string(subschema) and "format" in subschema:
             format_name = subschema["format"]
             if (

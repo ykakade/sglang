@@ -1,5 +1,6 @@
 """Unit tests for backend-specific JSON Schema prevalidation."""
 
+import re
 import unittest
 from unittest.mock import MagicMock
 
@@ -50,6 +51,30 @@ class TestXGrammarJSONSchemaValidation(unittest.TestCase):
                     UnsupportedJSONSchemaFeature, rf"keyword\(s\) {keyword}"
                 ):
                     validate_xgrammar_json_schema({keyword: {}})
+
+    def test_rejects_all_of_without_exactly_one_branch(self):
+        """A schema XGrammar would compile to "any JSON" must be an error."""
+        lower, upper = {"type": "integer", "minimum": 5}, {"maximum": 10}
+        multi_branch = {"allOf": [lower, upper]}
+        cases = (
+            (multi_branch, "#/allOf"),
+            ({"type": "integer", "allOf": []}, "#/allOf"),
+            ({"properties": {"x": multi_branch}}, "#/properties/x/allOf"),
+            (
+                {"$defs": {"X": multi_branch}, "$ref": "#/$defs/X"},
+                "#/$defs/X/allOf",
+            ),
+        )
+        for schema, pointer in cases:
+            with self.subTest(schema=schema):
+                with self.assertRaisesRegex(
+                    UnsupportedJSONSchemaFeature, rf"at {re.escape(pointer)} is not"
+                ):
+                    validate_xgrammar_json_schema(schema)
+
+        validate_xgrammar_json_schema(
+            {"$defs": {"X": lower}, "allOf": [{"$ref": "#/$defs/X"}]}
+        )
 
     def test_rejects_unknown_format(self):
         with self.assertRaisesRegex(
