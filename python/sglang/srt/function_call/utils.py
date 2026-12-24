@@ -2,12 +2,13 @@ import ast
 import json
 import logging
 import math
+import re
 import threading
 import warnings
 from copy import deepcopy
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
 import partial_json_parser
@@ -785,6 +786,27 @@ def get_json_schema_constraint(
         return json_schema
 
     return None
+
+
+def iter_tagged_arguments(
+    text: str, *, key_start: str, key_value_separator: re.Pattern[str], value_end: str
+) -> Iterator[Tuple[str, str, int]]:
+    """Yield ``(key, value, end)`` for each ``key_start key separator value value_end``.
+
+    A missing tag ends the scan: no later pair can have it either. A lazy regex
+    would search the rest of the text for it again from every ``key_start``.
+    """
+    cursor = 0
+    while (start := text.find(key_start, cursor)) != -1:
+        key_begin = start + len(key_start)
+        separator = key_value_separator.search(text, key_begin)
+        if separator is None:
+            return
+        end = text.find(value_end, separator.end())
+        if end == -1:
+            return
+        cursor = end + len(value_end)
+        yield text[key_begin : separator.start()], text[separator.end() : end], cursor
 
 
 def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) -> None:

@@ -1,5 +1,7 @@
+import ast
 import functools
 import json
+import time
 import unittest
 import warnings
 from unittest.mock import patch
@@ -596,6 +598,40 @@ class TestInklingDetector(unittest.TestCase):
         )
 
 
+class TestUnclosedToolCallCost(CustomTestCase):
+    def test_unclosed_tags_parse_in_linear_time(self):
+        """/parse_function_call parses client text on the server's event loop, so
+        a short text with unclosed calls or tags must not stall the server."""
+        tools = [Tool(type="function", function=Function(name="f", parameters={}))]
+        texts = (
+            ("pythonic", "[" + "".join(f"func1(a={i})" for i in range(10))),
+            (
+                "hunyuan",
+                "<tool_call>f<tool_sep>"
+                + "<arg_key>a</arg_key><arg_value>" * 500
+                + "</tool_call>",
+            ),
+            (
+                "spark25",
+                "<tool_call>f"
+                + "<arg_key>a</arg_key><arg_value>" * 500
+                + "</tool_call>",
+            ),
+            (
+                "k2_horizon",
+                "<ifm|tool_call>f"
+                + "<ifm|arg_key>a</ifm|arg_key><ifm|arg_value>" * 500
+                + "</ifm|tool_call>",
+            ),
+        )
+        for name, text in texts:
+            with self.subTest(parser=name, bytes=len(text)):
+                parser = FunctionCallParser(tools=tools, tool_call_parser=name)
+                start = time.process_time()
+                parser.parse_non_stream(text)
+                self.assertLess(time.process_time() - start, 1.0)
+
+
 class TestPythonicDetector(unittest.TestCase):
     def setUp(self):
         # Create sample tools for testing
@@ -607,6 +643,27 @@ class TestPythonicDetector(unittest.TestCase):
         # detect_and_parse does not exercise in isolation.
         self.assertTrue(self.detector.has_tool_call('[get_weather(location="Tokyo")]'))
         self.assertFalse(self.detector.has_tool_call("plain text only"))
+
+    def test_call_list_ends_at_its_own_bracket(self):
+        """A bracket inside a string argument does not end the call list, and a
+        later bracket in the text does not extend it."""
+        for query in ("'a]b'", '"a[b"', '"it\'s ]"', r"'it\'s ]'", '"""say "x]" """'):
+            with self.subTest(query=query):
+                call = f"[search(query={query})]"
+                result = self.detector.detect_and_parse(
+                    f"A {call} B (see note [1])]", self.tools
+                )
+                self.assertEqual(
+                    [json.loads(c.parameters) for c in result.calls],
+                    [{"query": ast.literal_eval(query)}],
+                )
+                self.assertEqual(result.normal_text, "A  B (see note [1])]")
+
+    def test_bracketed_expression_is_not_a_tool_call(self):
+        text = "Use items[len(items) - 1] or [f(x=i) for i in items]."
+        self.assertFalse(self.detector.has_tool_call(text))
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual((result.normal_text, result.calls), (text, []))
 
     def test_invalid_escape_sequence_still_parses(self):
         """An invalid Python escape (e.g. "\\d+") must not drop the tool call.

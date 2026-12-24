@@ -10,7 +10,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    iter_tagged_arguments,
+)
 
 TOOL_CALL_BEGIN = "<tool_call>"
 TOOL_CALL_END = "</tool_call>"
@@ -19,11 +22,7 @@ ARG_KEY_END = "</arg_key>"
 ARG_VALUE_BEGIN = "<arg_value>"
 ARG_VALUE_END = "</arg_value>"
 
-ARG_PAIR_PATTERN = re.compile(
-    rf"{re.escape(ARG_KEY_BEGIN)}(.*?){re.escape(ARG_KEY_END)}"
-    rf"{re.escape(ARG_VALUE_BEGIN)}(.*?){re.escape(ARG_VALUE_END)}",
-    re.DOTALL,
-)
+ARG_KEY_VALUE_SEPARATOR = re.compile(re.escape(ARG_KEY_END + ARG_VALUE_BEGIN))
 
 
 @dataclass(frozen=True)
@@ -92,8 +91,12 @@ def _parse_tool_call_xml(tool_xml: str, tools: list[Tool]) -> _Spark2_5ToolCall 
         return None
 
     arguments: dict[str, Any] = {}
-    for match in ARG_PAIR_PATTERN.finditer(body):
-        key, raw_value = match.group(1), match.group(2)
+    for key, raw_value, _ in iter_tagged_arguments(
+        body,
+        key_start=ARG_KEY_BEGIN,
+        key_value_separator=ARG_KEY_VALUE_SEPARATOR,
+        value_end=ARG_VALUE_END,
+    ):
         if not key:
             continue
         arguments[key] = _convert_value(

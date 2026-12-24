@@ -41,6 +41,11 @@ class K2V3Detector(BaseFormatDetector):
     _TOOL_CALL_END = "</ifm|tool_call>"
 
     _ARG_KEY_START = "<ifm|arg_key>"
+    _ARG_KEY_END = "</ifm|arg_key>"
+    _ARG_TYPE_START = "<ifm|arg_type>"
+    _ARG_TYPE_END = "</ifm|arg_type>"
+    _ARG_VALUE_START = "<ifm|arg_value>"
+    _ARG_VALUE_END = "</ifm|arg_value>"
 
     _THINK_PAIRS = (
         ("<ifm|think>", "</ifm|think>"),
@@ -60,12 +65,7 @@ class K2V3Detector(BaseFormatDetector):
         "</ifm|think_faster>",
     )
 
-    _ARG_PATTERN = re.compile(
-        r"<ifm\|arg_key>(.*?)</ifm\|arg_key>\s*"
-        r"(?:<ifm\|arg_type>(.*?)</ifm\|arg_type>\s*)?"
-        r"<ifm\|arg_value>(.*?)</ifm\|arg_value>",
-        re.DOTALL,
-    )
+    _WHITESPACE = re.compile(r"\s*")
 
     def __init__(self) -> None:
         super().__init__()
@@ -413,28 +413,51 @@ class K2V3Detector(BaseFormatDetector):
         if first_arg == -1:
             return [(name, {})]
 
-        argument_text = block[first_arg:]
         arguments: dict[str, Any] = {}
-        cursor = 0
-        for match in self._ARG_PATTERN.finditer(argument_text):
-            if argument_text[cursor : match.start()].strip():
-                raise ValueError("Malformed K2-v3 XML argument framing")
-            key = match.group(1).strip()
+        cursor = first_arg
+        while cursor < len(block):
+            key, cursor = self._read_element(
+                block, cursor, start_tag=self._ARG_KEY_START, end_tag=self._ARG_KEY_END
+            )
+            key = key.strip()
             if not key:
                 raise ValueError("K2-v3 XML argument is missing a key")
-            inline_type = match.group(2).strip() if match.group(2) else None
+            inline_type = None
+            if block.startswith(self._ARG_TYPE_START, cursor):
+                inline_type, cursor = self._read_element(
+                    block,
+                    cursor,
+                    start_tag=self._ARG_TYPE_START,
+                    end_tag=self._ARG_TYPE_END,
+                )
+                inline_type = inline_type.strip() or None
+            value, cursor = self._read_element(
+                block,
+                cursor,
+                start_tag=self._ARG_VALUE_START,
+                end_tag=self._ARG_VALUE_END,
+            )
             arguments[key] = self._coerce_value(
-                match.group(3),
+                value,
                 name,
                 key,
                 tools,
                 inline_type=inline_type,
                 from_text=True,
             )
-            cursor = match.end()
-        if argument_text[cursor:].strip():
-            raise ValueError("Malformed K2-v3 XML argument framing")
         return [(name, arguments)]
+
+    @classmethod
+    def _read_element(
+        cls, block: str, cursor: int, *, start_tag: str, end_tag: str
+    ) -> tuple[str, int]:
+        """The text of the element at ``cursor`` and the position of the next one."""
+        body_start = cursor + len(start_tag)
+        end = block.find(end_tag, body_start)
+        if end == -1 or not block.startswith(start_tag, cursor):
+            raise ValueError("Malformed K2-v3 XML argument framing")
+        next_element = cls._WHITESPACE.match(block, end + len(end_tag)).end()
+        return block[body_start:end], next_element
 
     def _items_from_calls(
         self,

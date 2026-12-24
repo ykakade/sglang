@@ -2,7 +2,7 @@ import ast
 import json
 import logging
 import re
-from typing import List
+from typing import List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
@@ -15,6 +15,47 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import safe_ast_parse
 
 logger = logging.getLogger(__name__)
+
+# A call list opens with a call that takes no arguments or a keyword argument;
+# prose such as "items[len(x) - 1]" does not.
+_CALL_LIST_START = re.compile(r"\[[a-zA-Z]\w*\((?:\)\s*[,\]]|[a-zA-Z]\w*=)")
+_BRACKET_OR_QUOTE = re.compile(r"""\\.|\"{3}|'{3}|[\[\]'"]""", re.DOTALL)
+
+
+def _find_call_list_end(text: str, start: int) -> int:
+    """The end of the list opened at ``start``, or -1 when it is not closed.
+    Brackets inside string literals do not count."""
+    depth = 0
+    quote = ""
+    for match in _BRACKET_OR_QUOTE.finditer(text, start):
+        token = match[0]
+        if quote:
+            # Three quotes in a one-quote string close it around an empty string.
+            if token in (quote, quote * 3):
+                quote = ""
+        elif token[0] in "'\"":
+            quote = token
+        elif token == "[":
+            depth += 1
+        elif token == "]":
+            depth -= 1
+            if depth == 0:
+                return match.end()
+    return -1
+
+
+def _find_call_list(text: str) -> Optional[Tuple[int, int]]:
+    """The span of the first ``[f(a=1), g()]`` in ``text``, in linear time."""
+    cursor = 0
+    while (opener := _CALL_LIST_START.search(text, cursor)) is not None:
+        start = opener.start()
+        end = _find_call_list_end(text, start)
+        if end == -1:
+            return None
+        if text[start : end - 1].rstrip().endswith(")"):
+            return start, end
+        cursor = end
+    return None
 
 
 class PythonicDetector(BaseFormatDetector):
@@ -32,13 +73,6 @@ class PythonicDetector(BaseFormatDetector):
     Reference: https://huggingface.co/meta-llama/Llama-4-Scout-17B-16E-Instruct?chat_template=default
     """
 
-    def __init__(self):
-        super().__init__()
-        self.tool_call_regex = re.compile(
-            r"\[([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s)?\),\s*)*([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
-            re.DOTALL,
-        )
-
     @staticmethod
     def _text_strip(text: str) -> str:
         # Llama 4 model sometime will output <|python_start|> and <|python_end|> tokens
@@ -48,7 +82,7 @@ class PythonicDetector(BaseFormatDetector):
         return text
 
     def has_tool_call(self, text: str) -> bool:
-        return bool(self.tool_call_regex.search(self._text_strip(text.strip())))
+        return _find_call_list(self._text_strip(text.strip())) is not None
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         # Try parsing the text as a Python list of function calls
@@ -57,13 +91,12 @@ class PythonicDetector(BaseFormatDetector):
         # Remove unexpected <|python_start|> and <|python_end|> for llama4
         text = self._text_strip(text)
 
-        match = self.tool_call_regex.search(text)
-        if match is None:
+        span = _find_call_list(text)
+        if span is None:
             return StreamingParseResult(normal_text=text, calls=[])
 
         # Extract the tool call part and any text before/after it
-        tool_call_start = match.start()
-        tool_call_end = match.end()
+        tool_call_start, tool_call_end = span
 
         normal_text_before = text[:tool_call_start] if tool_call_start > 0 else ""
         tool_call_text = text[tool_call_start:tool_call_end]

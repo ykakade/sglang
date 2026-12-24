@@ -2,7 +2,7 @@ import copy
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional, Set, Union
+from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple, Union
 from urllib.parse import unquote
 
 from xgrammar import StructuralTag
@@ -29,7 +29,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    iter_tagged_arguments,
+)
 from sglang.srt.parser.chat_parsing.response_parser import _schema_types
 
 logger = logging.getLogger(__name__)
@@ -307,32 +310,10 @@ class HunyuanDetector(BaseFormatDetector):
         if self._has_tool_sep:
             self._structural_tokens.append(self.tool_sep_token)
 
-        tc_end = _close(tool_call)
-        ak_end = _close(arg_key)
-        av_end = _close(arg_value)
-        self.tool_call_regex = re.compile(
-            re.escape(tool_call)
-            + r"(.*?)"
-            + r"(?:"
-            + re.escape(tool_sep)
-            + r"|(?="
-            + re.escape(arg_key)
-            + r"|"
-            + re.escape(tc_end)
-            + r"))"
-            + r"(.*?)"
-            + re.escape(tc_end),
-            re.DOTALL,
-        )
-        self.func_args_regex = re.compile(
-            re.escape(arg_key)
-            + r"(.*?)"
-            + re.escape(ak_end)
+        self._arg_key_value_separator = re.compile(
+            re.escape(self.arg_key_end_token)
             + r"\s*"
-            + re.escape(arg_value)
-            + r"(.*?)"
-            + re.escape(av_end),
-            re.DOTALL,
+            + re.escape(self.arg_value_start_token)
         )
 
         self._markers = (self.bot_token, self.eot_token, self.tool_call_start_token)
@@ -512,6 +493,24 @@ class HunyuanDetector(BaseFormatDetector):
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text or self.tool_call_start_token in text
 
+    def _split_call_body(self, body: str) -> Tuple[str, str]:
+        """The stripped name and the arguments of a call, without its outer tags."""
+        name_end = args_start = len(body)
+        if (sep := body.find(self.tool_sep_token)) != -1:
+            name_end, args_start = sep, sep + len(self.tool_sep_token)
+        # The separator is optional: the first argument also ends the name.
+        if (arg := body.find(self.arg_key_start_token, 0, name_end)) != -1:
+            name_end = args_start = arg
+        return body[:name_end].strip(), body[args_start:]
+
+    def _iter_arguments(self, text: str) -> Iterator[Tuple[str, str, int]]:
+        return iter_tagged_arguments(
+            text,
+            key_start=self.arg_key_start_token,
+            key_value_separator=self._arg_key_value_separator,
+            value_end=self.arg_value_end_token,
+        )
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         if not self.has_tool_call(text):
             return StreamingParseResult(normal_text=text, calls=[])
@@ -540,12 +539,13 @@ class HunyuanDetector(BaseFormatDetector):
 
                 after_bare_call = not in_wrapper
                 has_bare_call = has_bare_call or after_bare_call
-                match = self.tool_call_regex.match(text, marker.start())
-                if match is None:
+                end = text.find(self.tool_call_end_token, marker.end())
+                if end == -1:
                     break  # Do not expose an incomplete call as text.
-                cursor = match.end()
-                function_name, function_args = match.groups()
-                function_name = function_name.strip()
+                cursor = end + len(self.tool_call_end_token)
+                function_name, function_args = self._split_call_body(
+                    text[marker.end() : end]
+                )
                 if function_name not in tool_indices and not forward_unknown:
                     logger.warning(
                         "Model attempted to call undefined function: %s", function_name
@@ -553,7 +553,7 @@ class HunyuanDetector(BaseFormatDetector):
                     continue
 
                 arg_dict: Dict[str, Any] = {}
-                for key, value in self.func_args_regex.findall(function_args):
+                for key, value, _ in self._iter_arguments(function_args):
                     key = key.strip()
                     arg_dict[key] = self._parse_value(value, function_name, key, tools)
 
@@ -693,16 +693,15 @@ class HunyuanDetector(BaseFormatDetector):
             args_text = self._buffer
 
         # 1. Absorb closed <arg_key>..<arg_value> pairs, including duplicates.
-        matches = list(self.func_args_regex.finditer(args_text))
-        for m in matches[len(self._completed_arg_pairs) :]:
-            key, value = m.groups()
+        closed_args = list(self._iter_arguments(args_text))
+        for key, value, _ in closed_args[len(self._completed_arg_pairs) :]:
             key = key.strip()
             parsed_value = self._parse_value(
                 value, self._streaming_tool_name or "", key, tools
             )
             self._completed_arg_pairs.append((key, parsed_value))
             self._completed_args[key] = parsed_value
-        last_closed_end = matches[-1].end() if matches else 0
+        last_closed_end = closed_args[-1][2] if closed_args else 0
 
         # 2. Detect a partial (unclosed) kv pair at the tail.
         tail = args_text[last_closed_end:]
