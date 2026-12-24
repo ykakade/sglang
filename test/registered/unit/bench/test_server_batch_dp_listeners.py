@@ -53,7 +53,8 @@ class _FakeListener:
     the cache for half of its prompt. A finished /generate reaches the shared
     counters after `metrics_delay`; only `serves_metrics` serves /metrics.
     A streamed /generate is not answered until every party of `stream_barrier`
-    has sent its request."""
+    has sent its request. The prompt whose first token id is `cut_off_prompt`
+    never gets its last chunk, the one with the finish reason."""
 
     def __init__(
         self,
@@ -66,6 +67,7 @@ class _FakeListener:
         metrics_delay=0.0,
         serves_metrics=False,
         stream_barrier=None,
+        cut_off_prompt=None,
     ):
         self.first_chunk_delay = first_chunk_delay
         self.chunk_delay = chunk_delay
@@ -126,7 +128,7 @@ class _FakeListener:
                 try:
                     for step in range(1, max(lengths) + 1):
                         for index, n in enumerate(lengths):
-                            if step > n:
+                            if step > n or step == n == cut_off_prompt:
                                 continue
                             finish = {"type": "length"} if step == n else None
                             chunk = {
@@ -344,6 +346,18 @@ class TestDpListenerSplit(CustomTestCase):
             self._run(rank0)
         # The failure stopped rank 0's stream instead of waiting for its end.
         self.assertEqual(rank0.completed_streams, 0)
+
+    def test_cut_off_row_fails_the_batch(self):
+        """A row that started but never sent a finish reason fails the run under
+        its batch index, even when its stream ends with [DONE]."""
+        rank0 = self._listener()
+        rank1 = self._listener(cut_off_prompt=4)
+        rank0.server_info = _server_info(
+            [{"dp_rank": 0, "url": rank0.url}, {"dp_rank": 1, "url": rank1.url}]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, r"finish reason.*\[3\]"):
+            self._run(rank0)
 
 
 class TestConnectWithBaseUrl(CustomTestCase):
