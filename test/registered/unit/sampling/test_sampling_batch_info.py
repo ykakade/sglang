@@ -39,7 +39,9 @@ DEVICE = "cpu"
 # Helper: construct a minimal SamplingBatchInfo
 def _tables_step(additive, scaling=None):
     """A step whose penalty tables are given."""
-    step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
+    step = SimpleNamespace(
+        logit_penalties=lambda: (additive, scaling), uses_min_new_tokens=False
+    )
     step.apply = partial(PenaltyRows.apply, step)
     return step
 
@@ -87,6 +89,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         info.penalties = SimpleNamespace(
             apply=lambda logits: events.append("penalty"),
             commit=lambda token_ids: events.append("penalty commit"),
+            uses_min_new_tokens=False,
         )
         logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
         logprob_logits = torch.zeros(1, 4)

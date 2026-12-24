@@ -44,6 +44,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.grammar_mask import (
     apply_grammar_mask,
+    build_grammar_mask,
     build_verify_grammar_mask,
 )
 from sglang.srt.sampling.logit_bias import apply_logit_bias
@@ -336,9 +337,17 @@ def _adjust_before_watermark(
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
     if rows is None:
-        apply_grammar_mask(logits, sampling_info)
-    elif grammar_mask is not None:
-        grammar_mask.apply(logits)
+        grammar_mask = build_grammar_mask(
+            sampling_info.grammars,
+            vocab_size=sampling_info.vocab_size,
+            device=sampling_info.device,
+        )
+    if grammar_mask is not None:
+        apply_grammar_mask(
+            logits,
+            grammar_mask,
+            stop_tokens_banned=penalties is not None and penalties.uses_min_new_tokens,
+        )
     rows_per_request = 1 if rows is None else rows.width
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state

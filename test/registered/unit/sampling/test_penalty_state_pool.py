@@ -3,9 +3,15 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+import xgrammar as xgr
 
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.sampling.grammar_mask import build_grammar_mask
 from sglang.srt.sampling.penalties import PenaltyStatePool
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_pipeline import _adjust_before_watermark
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import build_penalty_rows
 from sglang.test.test_utils import CustomTestCase
@@ -83,6 +89,47 @@ class TestMinNewTokens(CustomTestCase):
             blocked[0].nonzero().flatten().tolist(), [0, 5, VOCAB_SIZE - 1]
         )
         self.assertFalse(blocked[1].any())
+
+    def test_stop_ban_yields_only_to_a_complete_grammar(self):
+        """Below min_new_tokens, a grammar that allows only stop tokens still
+        ends; one that can continue, or a row without a grammar, does not."""
+        eos = VOCAB_SIZE - 1
+        vocab = [bytes([ord("a") + i]) for i in range(eos)] + [b"<eos>"]
+        tokenizer_info = xgr.TokenizerInfo(
+            vocab, vocab_type=xgr.VocabType.RAW, stop_token_ids=[eos]
+        )
+        backend = XGrammarGrammarBackend(
+            SimpleNamespace(init_xgrammar=lambda: (tokenizer_info, [eos])),
+            vocab_size=VOCAB_SIZE,
+        )
+        grammars = [backend.dispatch_regex("a"), backend.dispatch_regex("ab*"), None]
+        for grammar in grammars[:2]:
+            grammar.accept_token(0)
+        pool = _pool()
+        reqs = [
+            _req(i, output_ids=[0], min_new_tokens=8, stop_token_ids=[eos])
+            for i in range(len(grammars))
+        ]
+        for req in reqs:
+            _admit(pool, req)
+        info = SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=DEVICE)
+        info.grammars = grammars
+        info.penalties = build_penalty_rows(reqs, pool)
+        verify = {
+            "rows": VerifyRows.block(torch.zeros(len(reqs), 1, dtype=torch.long)),
+            "grammar_mask": build_grammar_mask(
+                grammars, vocab_size=VOCAB_SIZE, device=DEVICE
+            ),
+        }
+
+        for name, kwargs in (("decode", {}), ("verify", verify)):
+            with self.subTest(name):
+                logits = torch.zeros(len(reqs), VOCAB_SIZE)
+                _adjust_before_watermark(logits, info, **kwargs)
+                allowed = [
+                    row.isfinite().nonzero().flatten().tolist() for row in logits
+                ]
+                self.assertEqual(allowed, [[eos], [1], list(range(eos))])
 
 
 class TestHistory(CustomTestCase):
