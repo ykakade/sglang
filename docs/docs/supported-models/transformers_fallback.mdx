@@ -21,6 +21,10 @@ python3 -m sglang.launch_server \
 
 Transformers fall back has supported most of available quantization in SGLang (except GGUF). See [Quantization page](../advanced_features/quantization) for more information about supported quantization in SGLang.
 
+### Sequence classification
+
+A `*ForSequenceClassification` checkpoint returns the logits of its trained head, one per label. The head must be the one that `transformers` uses for decoder models: a linear layer without bias on the last token. A checkpoint with a different head, or without one, fails to load. Pass `--is-embedding` at launch if the architecture has no SGLang implementation.
+
 ### Remote code
 
 This fallback also means that any model on the hub that can be used in `transformers` with `trust_remote_code=True` that correctly implements attention can be used in production!
