@@ -92,9 +92,11 @@ class Qwen3CoderDetector(BaseFormatDetector):
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}, {}
 
-    def _get_param_type(self, param_schema: Any) -> str:
+    def _get_param_type(
+        self, param_schema: Any, root_schema: Optional[dict] = None
+    ) -> str:
         """Infer the parser conversion type from a JSON schema parameter."""
-        inferred_type = infer_type_from_json_schema(param_schema)
+        inferred_type = infer_type_from_json_schema(param_schema, root_schema)
         if inferred_type is None:
             return "string"
         return str(inferred_type).strip().lower()
@@ -120,7 +122,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
 
-        param_type = self._get_param_type(param_config[param_name])
+        param_type = self._get_param_type(param_config[param_name], parameters)
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
             return convert_string_union_value(
                 value=param_value,

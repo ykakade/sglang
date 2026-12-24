@@ -189,6 +189,7 @@ def get_argument_type(
     - allOf: parameter must satisfy all type definitions
     - properties: inferred as object type
     - items: inferred as array type
+    - $ref: type of the referenced local schema
 
     Args:
         func_name: Name of the function/tool
@@ -202,12 +203,13 @@ def get_argument_type(
     if func_name not in name2tool:
         return None
     tool = name2tool[func_name]
-    properties = get_schema_properties(tool.function.parameters)
+    parameters = tool.function.parameters
+    properties = get_schema_properties(parameters)
     if arg_key not in properties:
         return None
 
     # Use new type inference function for complex JSON Schema support
-    return infer_type_from_json_schema(properties[arg_key])
+    return infer_type_from_json_schema(properties[arg_key], parameters)
 
 
 def _convert_to_number(value: str) -> Any:

@@ -614,7 +614,21 @@ def extract_types_from_schema(schema: Any) -> list[str]:
     return list(types) if types else ["string"]
 
 
-def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
+def _get_ref_target(ref: str, root_schema: Optional[Dict[str, Any]]) -> Any:
+    """The schema a local ``$ref`` names, or None when it cannot be resolved."""
+    if root_schema is None:
+        return None
+    if ref == "#":
+        return root_schema
+    return resolve_local_ref(ref, root_schema)
+
+
+def infer_type_from_json_schema(
+    schema: Dict[str, Any],
+    root_schema: Optional[Dict[str, Any]] = None,
+    *,
+    _ref_types: Optional[Dict[str, Optional[str]]] = None,
+) -> Optional[str]:
     """
     Infer the primary type of a parameter from JSON Schema.
 
@@ -625,15 +639,19 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     - allOf: parameter must satisfy all type definitions
     - properties: inferred as object type
     - items: inferred as array type
+    - $ref: type of the referenced schema, unless a keyword beside it gives one
 
     Args:
         schema: JSON Schema definition
+        root_schema: Schema that local ``$ref``s resolve against
 
     Returns:
         Inferred type ('string', 'number', 'object', 'array', etc.) or None
     """
     if not isinstance(schema, dict):
         return None
+    # Expand each reference once, so cycles end and dense graphs stay linear.
+    ref_types = {} if _ref_types is None else _ref_types
 
     # Priority 1: Direct type field (including type arrays)
     if "type" in schema:
@@ -654,7 +672,9 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
 
         if isinstance(schemas, list):
             for sub_schema in schemas:
-                inferred_type = infer_type_from_json_schema(sub_schema)
+                inferred_type = infer_type_from_json_schema(
+                    sub_schema, root_schema, _ref_types=ref_types
+                )
                 if inferred_type:
                     types.append(inferred_type)
 
@@ -681,7 +701,9 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     if "allOf" in schema and isinstance(schema["allOf"], list):
         schemas = schema["allOf"]
         for sub_schema in schemas:
-            inferred_type = infer_type_from_json_schema(sub_schema)
+            inferred_type = infer_type_from_json_schema(
+                sub_schema, root_schema, _ref_types=ref_types
+            )
             if inferred_type and inferred_type != "string":
                 return inferred_type
         return "string"
@@ -693,6 +715,16 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     # Priority 6: Infer array type
     if "items" in schema:
         return "array"
+
+    # Priority 7: Follow a local reference
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref not in ref_types:
+            ref_types[ref] = None
+            ref_types[ref] = infer_type_from_json_schema(
+                _get_ref_target(ref, root_schema), root_schema, _ref_types=ref_types
+            )
+        return ref_types[ref]
 
     return None
 

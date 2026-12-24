@@ -109,8 +109,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
         return {}, {}
 
     @staticmethod
-    def _declared_type(schema: Any) -> str:
-        inferred = infer_type_from_json_schema(schema)
+    def _declared_type(schema: Any, root_schema: Optional[dict] = None) -> str:
+        inferred = infer_type_from_json_schema(schema, root_schema)
         if inferred is None:
             return "string"
         return str(inferred).strip().lower()
@@ -135,7 +135,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 )
             return raw
 
-        kind = self._declared_type(schema_map[name])
+        kind = self._declared_type(schema_map[name], root_schema)
 
         if kind in _STRING_TYPES:
             return convert_string_union_value(

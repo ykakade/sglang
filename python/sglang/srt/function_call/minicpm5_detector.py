@@ -109,8 +109,10 @@ def parse_arguments(json_value):
             return json_value, False
 
 
-def _convert_param_value(key: str, val_text: str, props: dict) -> object:
-    arg_type = infer_type_from_json_schema(props.get(key, {}))
+def _convert_param_value(
+    key: str, val_text: str, props: dict, root_schema: dict
+) -> object:
+    arg_type = infer_type_from_json_schema(props.get(key, {}), root_schema)
     if arg_type is None or arg_type == "string":
         return val_text
     parsed_val, _ = parse_arguments(val_text)
@@ -176,7 +178,7 @@ def _parse_function_block(
                 continue
 
             val_text = _parameter_text(val_text, decoded.get(key))
-            arguments[key] = _convert_param_value(key, val_text, props)
+            arguments[key] = _convert_param_value(key, val_text, props, params)
             continue
 
         if text.startswith(PARAM_OPEN, pos_in_body):
