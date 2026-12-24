@@ -14,7 +14,7 @@ import json
 import re
 import unittest
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -647,6 +647,23 @@ class TestStreamingChunkBoundaries(CustomTestCase):
             (names.get(i), json.loads(arguments[i] or "{}")) for i in sorted(arguments)
         ]
         self.assertEqual(received, [([name], args) for name, args in EXPECTED_CALLS])
+
+    def test_call_without_arguments_keeps_the_next_call(self):
+        """A complete call with no arguments key streams `{}`, and the call
+        after it still reaches the client."""
+        for parser_name in ("hermes", "llama3", "qwen", "trinity"):
+            sample = SAMPLES[parser_name]
+            args_key = "parameters" if parser_name == "llama3" else "arguments"
+            weather, time = sample.calls
+            time = time.replace(f', "{args_key}": {{"timezone": "UTC"}}', "")
+            self.assertIn('{"name": "get_time"}', time)
+            chunks = replace(sample, calls=(time, weather)).one_token_per_chunk()
+            with self.subTest(parser=parser_name):
+                content, names, arguments = _stream(parser_name, chunks)
+                self.assertEqual(content.strip(), "")
+                self.assertEqual(names, {0: ["get_time"], 1: ["get_weather"]})
+                self.assertEqual(arguments[0], "{}")
+                self.assertEqual(json.loads(arguments[1]), EXPECTED_CALLS[0][1])
 
 
 def _make_test(parser_name: str, mode: str):
