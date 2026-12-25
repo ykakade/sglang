@@ -58,7 +58,7 @@ def grammars():
     key = FunctionCallParser([], "glm47").get_structure_constraint(
         "none", thinking_mode=True
     )
-    original = backend.dispatch_ebnf(key[1])
+    original = backend.dispatch_full_assistant_ebnf(key[1])
     reasoner = ReasonerGrammarBackend(
         backend, ReasoningParser(model_type="glm45"), tokenizer
     )
@@ -160,7 +160,7 @@ def test_noncanonical_full_assistant_grammar_keeps_original_matcher(grammars):
         "thinking_block ::= thinking_block_content",
         'thinking_block ::= "x" thinking_block_content',
     )
-    grammar = backend.dispatch_ebnf(altered)
+    grammar = backend.dispatch_full_assistant_ebnf(altered)
     assert backend.wrap_full_assistant_grammar(grammar, altered) is grammar
 
 
@@ -172,7 +172,7 @@ def test_thinking_metadata_shared_without_sharing_generation_constraints(grammar
             f'text_block ::= "{suffix}"' if line.startswith("text_block ::=") else line
             for line in template.key_string.splitlines()
         )
-        original = backend.dispatch_ebnf(key)
+        original = backend.dispatch_full_assistant_ebnf(key)
         originals.append(original)
         optimized.append(backend.wrap_full_assistant_grammar(original.copy(), key))
 

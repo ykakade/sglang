@@ -69,6 +69,43 @@ def test_batched_mask_preserves_sparse_rows_and_reasoner_states(prefix, extra_ro
     assert torch.equal(serial, batched)
 
 
+def _allows_eos(grammar, text: str) -> bool:
+    for token in text.encode():
+        grammar.accept_token(token)
+    mask = grammar.allocate_vocab_mask(257, 1, "cpu")
+    grammar.fill_vocab_mask(mask, 0)
+    return bool(mask[0, 256 // 32] & 1)
+
+
+@pytest.mark.parametrize("key_type, prefix", [("regex", ""), ("ebnf", "root ::= ")])
+def test_text_that_can_match_eos_ends_only_when_complete(key_type, prefix):
+    """EOS must not pass as the literal text ``<eos>``: the output would stop
+    before it satisfies the client's pattern."""
+    backend = XGrammarGrammarBackend(_RawTokenizer(), vocab_size=257)
+    grammar = backend._init_value_dispatch((key_type, prefix + r"[^\n]{6,}"), False)
+    assert not _allows_eos(grammar.copy(), "")
+    assert not _allows_eos(grammar.copy(), "Paris")
+    assert _allows_eos(grammar, "Paris.")
+    grammar.accept_token(256)
+    assert grammar.is_terminated()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("regex", r"[a-z]+<eos>"),
+        ("regex", r"[a-z]+\<eos\>"),
+        ("ebnf", 'root ::= [a-z]+ "<eos>"'),
+        ("full_assistant_ebnf", r"root ::= [^\n]{6,}"),
+    ],
+)
+def test_grammar_that_means_the_eos_token_can_emit_it(key):
+    """A pattern that spells a stop token, and SGLang's own whole-turn grammars,
+    keep the token; otherwise the model must type its text piece by piece."""
+    backend = XGrammarGrammarBackend(_RawTokenizer(), vocab_size=257)
+    assert _allows_eos(backend._init_value_dispatch(key, False), "a")
+
+
 class _SpyBatchMatcher:
     def __init__(self, inner):
         self._inner = inner
