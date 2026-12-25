@@ -820,6 +820,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Set at the first waiting-queue entry under plain FCFS and kept across
+        # retractions; a count, so TP ranks agree where a clock would not.
+        self.fcfs_arrival_index: Optional[int] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""

@@ -31,6 +31,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightSteps,
@@ -47,6 +48,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import RequestReti
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -183,7 +185,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         req = Req(
             rid=rid,
             origin_input_text="",
-            origin_input_ids=[1, 2, 3],
+            origin_input_ids=array("q", [1, 2, 3]),
             sampling_params=SamplingParams(),
             return_logprob=return_logprob,
         )
@@ -312,9 +314,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         )
         scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
 
-    def _retract_by_kv_full(self, scheduler: Scheduler, req: Req):
+    def _retract_by_kv_full(self, scheduler: Scheduler, reqs: List[Req]):
         batch = self._make_batch(
-            scheduler, reqs=[req], forward_mode=ForwardMode.DECODE, with_tensors=True
+            scheduler, reqs=reqs, forward_mode=ForwardMode.DECODE, with_tensors=True
         )
         batch.spec_algorithm = SpeculativeAlgorithm.NONE
         scheduler.token_to_kv_pool_allocator.page_size = 1
@@ -635,9 +637,76 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = self._new_scheduler()
         req, frees = self._decode_req_with_pending_offload(scheduler)
 
-        self._retract_by_kv_full(scheduler, req)
+        self._retract_by_kv_full(scheduler, [req])
 
         self.assertEqual(frees, [("run", True)])
+
+    def _fcfs_scheduler(self) -> Scheduler:
+        scheduler = self._new_scheduler()
+        scheduler.schedule_planner = SchedulePlanner(
+            policy="fcfs",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        scheduler.enable_priority_scheduling = False
+        scheduler.abort_on_priority_when_disabled = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler._linker_ingress_pending = None
+        scheduler.enable_hicache_storage = scheduler.enable_lmcache = False
+        scheduler.max_queued_requests = None
+        scheduler.processed_tokens_counter = 0
+        return scheduler
+
+    def _admission_order(self, scheduler: Scheduler) -> List[str]:
+        planner = scheduler.schedule_planner
+        return [req.rid for req in planner.calc_priority(scheduler.waiting_queue)]
+
+    def test_fcfs_kv_full_retract_keeps_arrival_order(self):
+        """Under fcfs, a request retracted on a full KV pool is admitted before
+        every later arrival, and after an earlier one that still waits."""
+        scheduler = self._fcfs_scheduler()
+        reqs = [self._make_req(f"r{i}") for i in range(6)]
+        for req in reqs:
+            scheduler._add_request_to_queue(req)
+
+        def retract_all_but_one(running):
+            # The last one has the most output tokens, so it is the one kept.
+            for num_tokens, req in enumerate(running, start=1):
+                req.output_ids = array("q", range(num_tokens))
+            move(running, scheduler.running_reqs)
+            check = scheduler.token_to_kv_pool_allocator.check_decode_capacity
+            check.side_effect = [False] * len(running) + [True] * 2
+            with patch.object(ScheduleBatch, "prepare_for_decode"):
+                self._retract_by_kv_full(scheduler, running)
+
+        # r0 was passed over, e.g. while its storage prefetch ran.
+        retract_all_but_one([reqs[1], reqs[2], reqs[3]])
+        self.assertEqual(
+            self._admission_order(scheduler), ["r0", "r1", "r2", "r4", "r5"]
+        )
+
+        retract_all_but_one([reqs[2], reqs[4]])
+        self.assertEqual(self._admission_order(scheduler), ["r0", "r1", "r2", "r5"])
+
+    def test_fcfs_retract_pause_keeps_arrival_order(self):
+        """Under fcfs, the running requests a retract pause takes back are admitted
+        before the requests that were still waiting."""
+        scheduler = self._fcfs_scheduler()
+        reqs = [self._make_req(f"r{i}") for i in range(4)]
+        for req in reqs:
+            scheduler._add_request_to_queue(req)
+        # Batch order is not arrival order.
+        running = [reqs[1], reqs[0]]
+        move(running, scheduler.running_reqs)
+        scheduler.running_batch = self._make_batch(
+            scheduler, reqs=running, with_tensors=True
+        )
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual(self._admission_order(scheduler), ["r0", "r1", "r2", "r3"])
 
     def _pd_decode_scheduler(self, backend="cpu_tensor"):
         scheduler = self._new_scheduler()

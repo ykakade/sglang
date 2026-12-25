@@ -4854,7 +4854,11 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
-                move([req], self.waiting_queue)
+                move(
+                    [req],
+                    self.waiting_queue,
+                    at=self.schedule_planner.enqueue_position(self.waiting_queue, req),
+                )
             elif not self.uocr_runtime.enqueue(
                 self.waiting_queue, req, is_retracted=is_retracted
             ):

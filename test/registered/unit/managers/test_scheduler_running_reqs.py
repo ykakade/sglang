@@ -219,6 +219,7 @@ class TestRunningReqsHooks(CustomTestCase):
         s.min_free_slots_delayer = None
         s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
         s.schedule_planner = Mock(
+            enqueue_position=lambda *_: None,
             bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),

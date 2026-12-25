@@ -4,7 +4,8 @@ import logging
 import math
 import os
 import random
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+from bisect import bisect_left
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, Set
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
@@ -207,9 +208,27 @@ class SchedulePlanner:
         )
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
+        # Only plain FCFS admits in list order; every other ranker sorts the queue.
+        self._admits_in_list_order = (
+            isinstance(self.ranker, FcfsRanker) and self.ranker.priority_sign is None
+        )
+        self._num_fcfs_arrivals = 0
         self._waiting_prefix_refresh_calls = 0
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+        )
+
+    def enqueue_position(self, waiting: Sequence[Req], req: Req) -> Optional[int]:
+        """Where `req` joins the waiting queue; None is the back. Under plain FCFS
+        a request that was queued before returns to its place by arrival."""
+        if not self._admits_in_list_order:
+            return None
+        if req.fcfs_arrival_index is None:
+            req.fcfs_arrival_index = self._num_fcfs_arrivals
+            self._num_fcfs_arrivals += 1
+            return None
+        return bisect_left(
+            waiting, req.fcfs_arrival_index, key=lambda r: r.fcfs_arrival_index
         )
 
     def calc_priority(
