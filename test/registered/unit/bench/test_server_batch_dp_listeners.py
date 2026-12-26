@@ -301,6 +301,48 @@ class TestDpListenerSplit(CustomTestCase):
         # The before/after /metrics delta brackets exactly the batch.
         self.assertEqual(result.cache_hit_rate, 0.5)
 
+    def test_mixed_lengths_warm_each_prefix_on_its_listener(self):
+        """Delayed warmup counters must stay out of the measured batch."""
+        rank0 = self._listener(serves_metrics=True)
+        rank1 = self._listener(metrics_delay=0.3)
+        rank0.server_info = _server_info(
+            [{"dp_rank": 0, "url": rank0.url}, {"dp_rank": 1, "url": rank1.url}]
+        )
+
+        (result,) = self._run(rank0, input_len_list="1024,16,1,8,3", cache_hit_rate=0.5)
+
+        (first,) = rank0.generate_bodies(stream=False)
+        (second,) = rank1.generate_bodies(stream=False)
+        self.assertEqual(first["input_ids"], [[1] * 512, [5]])
+        self.assertEqual(second["input_ids"], [[2] * 8, [4] * 4])
+        self.assertEqual(result.cache_hit_rate, 525 / 1052)
+
+    def test_mixed_lengths_full_warmup(self):
+        """At 100% every prefix must cover the entire corresponding prompt."""
+        base = self._listener(serves_metrics=True)
+        base.server_info = _server_info([])
+        self._run(base, input_len_list="16,1024", cache_hit_rate=1.0)
+
+        (sent,) = base.generate_bodies(stream=True)
+        (warmed,) = base.generate_bodies(stream=False)
+        self.assertEqual(warmed["input_ids"], sent["input_ids"])
+
+    def test_empty_prefixes_skip_their_images(self):
+        """Filtering zero-token prefixes must keep the remaining images aligned."""
+        base = self._listener()
+        for rate, expected in [(0.1, 0), (0.5, 2)]:
+            sent = server_batch._warmup_cache(
+                url=base.url,
+                input_ids=[[1], [2, 3, 4, 5]],
+                image_data=["first", "second"],
+                cache_hit_rate=rate,
+            )
+            self.assertEqual(sent, expected)
+
+        (warmed,) = base.generate_bodies(stream=False)
+        self.assertEqual(warmed["input_ids"], [[2, 3]])
+        self.assertEqual(warmed["image_data"], ["second"])
+
     def test_single_listener_sends_one_request(self):
         base = self._listener(serves_metrics=True)
         base.server_info = _server_info([])
