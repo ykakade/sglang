@@ -1156,6 +1156,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 aux_data_ptrs=src_ptrs,
                 aux_item_lens=src_lens,
                 kv_cache_dtype_str="auto",
+                kv_cache_torch_dtype="bfloat16",
                 kv_layout=None,
                 kv_item_lens=[],
                 state_item_lens=[],
@@ -5698,6 +5699,7 @@ def _construct_common_kv_manager(
 ):
     kv_args = SimpleNamespace(
         kv_cache_dtype_str="bfloat16",
+        kv_cache_torch_dtype="bfloat16",
         kv_layout=None,
         watermark_policy=None,
         kv_item_lens=[],

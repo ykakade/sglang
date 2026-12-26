@@ -984,7 +984,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 tp_worker=SimpleNamespace(
                     is_hybrid_swa=hybrid_swa,
                     model_runner=SimpleNamespace(
-                        kv_cache_dtype_str="bfloat16", watermark=None
+                        kv_cache_dtype_str="auto",
+                        kv_cache_dtype=env.target_pool.dtype,
+                        watermark=None,
                     ),
                 ),
             ),
@@ -1031,7 +1033,12 @@ class TestDecodeRetractionBackup(CustomTestCase):
             hybrid_swa=True,
             host_receive_threshold=0,
         )
-        queue, _ = self._receive_queue(env)
+        queue, kv_args = self._receive_queue(env)
+        # "auto" alone would pair with a prefill storing another compute dtype.
+        self.assertEqual(
+            (kv_args.kv_cache_dtype_str, kv_args.kv_cache_torch_dtype),
+            ("auto", "bfloat16"),
+        )
         group = env.cache.host_pool_group
         full_host = group.get_pool(PoolName.KV)
         # The window's state entry lands in its own host pool.

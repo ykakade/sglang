@@ -113,7 +113,7 @@ class Engine(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def kv_manager(self, mode, **attrs):
+    def kv_manager(self, mode, kv_cache_torch_dtype="bfloat16", **attrs):
         """A rank's KV manager from its constructor, which binds no socket and registers no row here."""
         kv_args = NS(
             # what the constructor reads and try_ensure_parallel_info compares with the prefill engine's
@@ -121,9 +121,11 @@ class Engine(unittest.TestCase):
             engine_rank=0,
             watermark_policy=None,
             kv_cache_dtype_str="auto",
+            kv_cache_torch_dtype=kv_cache_torch_dtype,
             kv_layout=None,
             kv_item_lens=[],
             state_types=[],
+            aux_item_lens=[],
             system_dp_rank=0,
             pp_rank=0,
         )
@@ -349,6 +351,33 @@ class Decode(Engine):
         self.heartbeat()
         self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.assertIn("Could not fetch bootstrap info", self.manager.failure_records[1])
+
+
+class KvCacheDtype(Engine):
+    def test_decode_refuses_a_prefill_whose_auto_kv_cache_holds_another_dtype(self):
+        """BUG REGRESSION. fp16 and bf16 KV caches are both labelled "auto" and have equal byte sizes, so a decode
+        must not pair on the label: it would read the prefill's fp16 bytes as bf16 values and answer with garbage.
+        """
+        # None: a server that predates the field, which only the label can check.
+        for prefill, decode, pairs in (
+            ("float16", "bfloat16", False),
+            ("bfloat16", "bfloat16", True),
+            (None, "bfloat16", True),
+            ("float16", None, True),
+        ):
+            with self.subTest(prefill=prefill, decode=decode):
+                with mock.patch.object(conn.CommonKVBootstrapServer, "run"):
+                    self.http.server = conn.CommonKVBootstrapServer("127.0.0.1", 8998)
+                self.kv_manager(
+                    DisaggregationMode.PREFILL,
+                    kv_cache_torch_dtype=prefill,
+                    bootstrap_host="127.0.0.1",
+                    bootstrap_port=8998,
+                ).register_to_bootstrap()
+                manager = self.kv_manager(
+                    DisaggregationMode.DECODE, kv_cache_torch_dtype=decode
+                )
+                self.assertEqual(manager.try_ensure_parallel_info(ADDR), pairs)
 
 
 class Deregister(Engine):

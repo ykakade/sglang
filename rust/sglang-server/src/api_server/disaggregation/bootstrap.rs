@@ -42,6 +42,9 @@ struct PrefillServerInfo {
     pp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    /// Omitted when the prefill ranks predate the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_cache_torch_dtype: Option<String>,
     /// Omitted, as a server that predates version negotiation answers, when
     /// the prefill ranks did not register them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +138,7 @@ struct Topology {
     pp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    kv_cache_torch_dtype: Option<String>,
     transfer_backend: Option<String>,
     /// Header layout versions (`Header Ver`) the ranks speak.
     header_vers: Option<Vec<u16>>,
@@ -240,6 +244,8 @@ struct Route {
     #[serde(default)]
     kv_cache_dtype: Option<String>,
     #[serde(default)]
+    kv_cache_torch_dtype: Option<String>,
+    #[serde(default)]
     transfer_backend: Option<String>,
     #[serde(default)]
     header_vers: Option<Vec<u16>>,
@@ -335,6 +341,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
             topo.kv_cache_dtype = body.kv_cache_dtype.clone();
+        }
+        if topo.kv_cache_torch_dtype.is_none() {
+            topo.kv_cache_torch_dtype = body.kv_cache_torch_dtype.clone();
         }
         if topo.kv_layout.is_none() {
             topo.kv_layout = body.kv_layout.clone();
@@ -455,6 +464,7 @@ async fn route_get(
             pp_size: topo.pp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
+            kv_cache_torch_dtype: topo.kv_cache_torch_dtype.clone(),
             transfer_backend: topo.transfer_backend.clone(),
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
@@ -768,6 +778,16 @@ mod tests {
         let (_, body) = request(addr, "GET", SENTINEL, None);
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["dsv41_spec_layout"], layout);
+    }
+
+    /// Decode refuses a prefill by this field, so a registry that drops it
+    /// admits an fp16 prefill to a bf16 decode.
+    #[test]
+    fn kv_cache_torch_dtype_reaches_decode() {
+        let (_rt, addr) = start_on_free_port();
+        let body = put_route(serde_json::json!({"kv_cache_torch_dtype": "float16"}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        assert_eq!(sentinel_info(addr)["kv_cache_torch_dtype"], "float16");
     }
 
     #[test]

@@ -154,6 +154,7 @@ from sglang.srt.mem_cache.decode_prealloc import (
     pre_alloc_fill_len,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
@@ -778,6 +779,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.system_dp_rank = get_parallel().dp_rank
         kv_args.kv_cache_dtype_str = (
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
+        )
+        kv_args.kv_cache_torch_dtype = normalize_dtype(
+            self.scheduler.tp_worker.model_runner.kv_cache_dtype
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
         transfer_kv_pool = (

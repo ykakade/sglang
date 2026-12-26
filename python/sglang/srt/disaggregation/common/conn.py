@@ -203,6 +203,8 @@ class PrefillServerInfo:
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
     stores_to_linker: bool = False
+    # None when the prefill predates the field.
+    kv_cache_torch_dtype: Optional[str] = None
     # None when the prefill predates version negotiation.
     transfer_backend: Optional[str] = None
     # Parallel lists: Header Vers, and the [min, max] Transport Ver under each.
@@ -394,6 +396,7 @@ class CommonKVManager(BaseKVManager):
     _success_times: Optional[Dict[int, float]] = None
 
     transfer_backend: Optional[str] = None
+    kv_cache_torch_dtype: Optional[str] = None
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
@@ -439,6 +442,7 @@ class CommonKVManager(BaseKVManager):
             get_disagg().disaggregation_decode_enable_radix_cache
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
+        self.kv_cache_torch_dtype = args.kv_cache_torch_dtype
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.supported_versions = cap_versions(
             self.supported_versions,
@@ -2238,6 +2242,21 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --kv-cache-dtype value."
             )
 
+        # Equal labels can hide different bytes: fp16 and bf16 pools are both "auto".
+        if (
+            info.kv_cache_torch_dtype is not None
+            and self.kv_cache_torch_dtype is not None
+            and info.kv_cache_torch_dtype != self.kv_cache_torch_dtype
+        ):
+            logger.error(
+                f"KV cache dtype mismatch: prefill server {bootstrap_addr} stores "
+                f"{info.kv_cache_torch_dtype} KV, but decode server stores "
+                f"{self.kv_cache_torch_dtype} (--kv-cache-dtype "
+                f"{self.kv_cache_dtype_str} on both). With --kv-cache-dtype auto, "
+                f"use the same --dtype on both servers or set --kv-cache-dtype."
+            )
+            return False
+
         minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
             StateType.MINIMAX_INDEX_K,
             StateType.MINIMAX_DENSE_KV,
@@ -2522,6 +2541,7 @@ class CommonKVManager(BaseKVManager):
             "rank_port": self.rank_port,
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
+            "kv_cache_torch_dtype": self.kv_cache_torch_dtype,
             "transfer_backend": self.transfer_backend,
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
@@ -4306,6 +4326,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.dp_size = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
+        self.kv_cache_torch_dtype: Optional[str] = None
         self.transfer_backend: Optional[str] = None
         self.header_vers: Optional[list] = None
         self.transport_vers: Optional[list] = None
@@ -4439,6 +4460,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         rank_port = int(data["rank_port"])
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
+        kv_cache_torch_dtype = data.get("kv_cache_torch_dtype")
         kv_layout = data.get("kv_layout")
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
@@ -4524,6 +4546,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         if self.kv_cache_dtype is None and kv_cache_dtype is not None:
             self.kv_cache_dtype = kv_cache_dtype
+
+        if self.kv_cache_torch_dtype is None:
+            self.kv_cache_torch_dtype = kv_cache_torch_dtype
 
         if self.kv_layout is None and kv_layout is not None:
             self.kv_layout = kv_layout
@@ -4619,6 +4644,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 pp_size=self.pp_size,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_torch_dtype=self.kv_cache_torch_dtype,
                 transfer_backend=self.transfer_backend,
                 header_vers=self.header_vers,
                 transport_vers=self.transport_vers,
@@ -4648,6 +4674,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("spec_kv_layout")
             if info.kv_layout is None:
                 payload.pop("kv_layout")
+            if info.kv_cache_torch_dtype is None:
+                payload.pop("kv_cache_torch_dtype")
             if info.transfer_backend is None:
                 payload.pop("transfer_backend")
             if info.header_vers is None:
