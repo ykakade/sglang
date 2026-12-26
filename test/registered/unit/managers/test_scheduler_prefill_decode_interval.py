@@ -21,11 +21,14 @@ from sglang.srt.managers.prefill_delayer import (
     RecentPrefillBatchSizeTracker,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import dp_attn
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -135,12 +138,33 @@ class _CpuGroup:
         rows = self.collective("prefill_delayer", local)
         output.view(len(rows), -1).copy_(torch.stack(rows))
 
+    def mlp_sync_exchange(self, output, local, group=None):
+        rows = self.collective("mlp_sync", local)
+        output.copy_(torch.cat(rows))
 
-class _DecodingBatch:
-    def __init__(self, num_reqs: int):
-        self.reqs = [SimpleNamespace(finished=False) for _ in range(num_reqs)]
-        self.forward_mode = SimpleNamespace(is_extend=lambda: False)
+
+class _Req:
+    rid = "req"
+    seqlen = 1
+    finished = False
+    pp_linker_verdict_pending = False
+    extend_end = prefix_len = 0
+
+
+class _Batch:
+    def __init__(self, reqs, forward_mode=ForwardMode.DECODE, chunked_req=None):
+        self.reqs = list(reqs)
+        self.forward_mode = forward_mode
+        self.chunked_req = chunked_req
         self.is_extend_in_batch = False
+        self.dp_max_decoding_reqs = None
+        self.spec_info = self.seq_lens_cpu = None
+        self.encoder_swa_reset = None
+        self.return_logprob = False
+        self.extend_num_tokens = len(self.reqs)
+        self.extend_logprob_start_lens = [0] * len(self.reqs)
+        self.extend_lens = [1] * len(self.reqs)
+        self.prefix_lens = [0] * len(self.reqs)
         self.is_prefill_only = False
         self.batch_is_full = False
 
@@ -151,7 +175,18 @@ class _DecodingBatch:
         return not self.reqs
 
     def filter_batch(self, reqs_to_exclude=()):
-        pass
+        self.reqs = [r for r in self.reqs if r not in reqs_to_exclude]
+
+
+def _decoding_batch(num_reqs: int) -> _Batch:
+    return _Batch([_Req() for _ in range(num_reqs)])
+
+
+class _Adapter(dp_attn.SchedulerDPAttnAdapter):
+    __slots__ = ()
+
+    def get_idle_batch(self):
+        return _Batch([], ForwardMode.IDLE)
 
 
 def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
@@ -191,23 +226,30 @@ def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
             s.admitted.append(waiting)
         return None, running_batch
 
-    def mlp_sync(batch, need_sync=None):
-        group.collective("mlp_sync", None)
-        return batch
-
     s._get_new_batch_prefill_raw = Mock(side_effect=plan_prefill)
     s.update_running_batch = lambda batch: batch
-    s.dp_attn_adapter = Mock()
-    s.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = mlp_sync
-    s.dp_attn_adapter.maybe_convert_decode_to_extend.side_effect = lambda b: b
+    s.dp_attn_adapter = _Adapter(
+        model_runner=SimpleNamespace(
+            prefill_cuda_graph_runner=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            model_config=None,
+        ),
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        tree_cache=None,
+        offload_tags={"cpu-gather"},
+        model_config=None,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        get_require_mlp_sync=lambda: True,
+    )
     s.ngram_embedding_manager = Mock()
     s.ngram_embedding_manager.prepare_for_forward.side_effect = lambda b, **_: b
     return s
 
 
 class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
-    """In the round after an extend, a DP rank at or above the min batch size
-    defers prefill and a rank below it plans one. With the prefill delayer on,
+    """With no gathered count for the last step, a DP rank at or above
+    the min batch size defers prefill and a rank below it plans one. With the prefill delayer on,
     planning runs the delayer's all-gather, so the deferring rank must join it
     or the two ranks enter different collectives on the same group."""
 
@@ -216,7 +258,11 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         self.enterContext(published_topology(tp_size=2, attn_dp_size=2))
         self.enterContext(
             get_parallel().override(
-                tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+                tp_group=SimpleNamespace(
+                    cpu_group=None,
+                    device_group=None,
+                    active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                )
             )
         )
         self.group = _CpuGroup(world_size=2)
@@ -224,6 +270,11 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
             patch(
                 "sglang.srt.managers.prefill_delayer.all_gather_single",
                 side_effect=self.group.delayer_all_gather,
+            )
+        )
+        self.enterContext(
+            patch.object(
+                dp_attn, "exchange_sync_rows", side_effect=self.group.mlp_sync_exchange
             )
         )
 
@@ -234,7 +285,7 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         for s in ranks:
             _arm(s)
         steps = [
-            (lambda s=s, n=n: s.get_next_batch_to_run(_DecodingBatch(n), None))
+            (lambda s=s, n=n: s.get_next_batch_to_run(_decoding_batch(n), None))
             for s, n in zip(ranks, running_sizes)
         ]
         errors = self.group.run(steps)
@@ -284,6 +335,88 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         ranks[0]._get_new_batch_prefill_raw.assert_not_called()
         ranks[1]._get_new_batch_prefill_raw.assert_called_once()
         self.assertEqual(self.group.log, [["mlp_sync"], ["mlp_sync"]])
+
+    def _run_long_prefill(self, *, running_sizes, spec, delayer):
+        """Rank 1 has one endless chunked prompt waiting. Returns each rank's
+        forward modes over 7 rounds, starting with the prompt's first chunk."""
+        ranks = [
+            _make_dp_rank(
+                self.group, min_bs=2, delayer=self._delayer() if delayer else None
+            )
+            for _ in running_sizes
+        ]
+        chunked = _Req()
+        chunked.owner_list = ranks[1].chunked_reqs
+        ranks[1].chunked_reqs = [chunked]
+
+        def plan_chunk(prefill_delayer_single_pass, running_batch):
+            return _Batch([chunked], ForwardMode.EXTEND, chunked), running_batch
+
+        ranks[1]._get_new_batch_prefill_raw = plan_chunk
+        modes = [[], []]
+
+        def run_rank(i, s, running_batch):
+            s.spec_algorithm = SimpleNamespace(is_none=lambda: not spec)
+            last_batch = None
+            for _ in range(7):
+                plan = s.get_next_batch_to_run(running_batch, last_batch)
+                running_batch, last_batch = plan.running_batch, plan.batch_to_run
+                modes[i].append(last_batch.forward_mode)
+
+        steps = [
+            (lambda i=i, s=s, n=n: run_rank(i, s, _decoding_batch(n)))
+            for i, (s, n) in enumerate(zip(ranks, running_sizes))
+        ]
+        self.assertEqual(self.group.run(steps), [None, None])
+        return modes
+
+    def test_rank_below_min_bs_defers_while_a_peer_is_above(self):
+        """A long prompt on a lightly loaded DP rank must leave the busy ranks
+        their decode rounds between chunks."""
+        extend, decode, idle = (
+            ForwardMode.EXTEND,
+            ForwardMode.DECODE,
+            ForwardMode.IDLE,
+        )
+        for spec in (False, True):
+            for delayer in (False, True):
+                with self.subTest(spec=spec, delayer=delayer):
+                    busy, light = self._run_long_prefill(
+                        running_sizes=[3, 1], spec=spec, delayer=delayer
+                    )
+                    self.assertEqual(light, [extend, decode, decode] * 2 + [extend])
+                    stalled = idle if spec else decode
+                    self.assertEqual(busy, [stalled, decode, decode] * 2 + [stalled])
+
+    def test_every_rank_below_min_bs_admits_each_round(self):
+        """An unfinished chunked prompt is not decoding, so it must not lift its
+        rank to the min batch size."""
+        _, light = self._run_long_prefill(
+            running_sizes=[1, 1], spec=False, delayer=False
+        )
+        self.assertEqual(light, [ForwardMode.EXTEND] * 7)
+
+    def test_finished_prefill_counts_toward_min_bs(self):
+        """Requests whose prefill completes this step decode in the next round,
+        so every rank must already count them there."""
+        ranks = [_make_dp_rank(self.group, min_bs=3, delayer=None) for _ in range(2)]
+        ranks[1]._get_new_batch_prefill_raw = (
+            lambda prefill_delayer_single_pass, running_batch: (
+                _Batch([_Req(), _Req()], ForwardMode.EXTEND),
+                running_batch,
+            )
+        )
+        batches = [None, None]
+
+        def run_rank(i):
+            plan = ranks[i].get_next_batch_to_run(_decoding_batch(1), None)
+            batches[i] = plan.batch_to_run
+
+        errors = self.group.run([lambda: run_rank(0), lambda: run_rank(1)])
+        self.assertEqual(errors, [None, None])
+        self.assertEqual([b.dp_max_decoding_reqs for b in batches], [3, 3])
+        for s, batch in zip(ranks, batches):
+            self.assertTrue(s._should_defer_prefill(_decoding_batch(0), batch))
 
 
 if __name__ == "__main__":

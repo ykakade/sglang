@@ -186,6 +186,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Requests this rank decodes once this step is done.
+    num_decoding_reqs: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -201,6 +203,7 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    max_decoding_reqs: Optional[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -227,6 +230,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self.num_decoding_reqs,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +258,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # num_decoding_reqs
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -349,12 +354,22 @@ class MLPSyncBatchInfo:
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
+        global_decoding_reqs = tp0_info_cpu[:, 17].tolist()
         if use_all_reduce:
             # Retiree slots can carry all-reduce garbage across a mask flip.
-            self.global_num_tokens, self.global_num_tokens_for_logprob = (
+            (
+                self.global_num_tokens,
+                self.global_num_tokens_for_logprob,
+                global_decoding_reqs,
+            ) = (
                 [t if 0 <= t <= 1 << 30 else 0 for t in col]
-                for col in (self.global_num_tokens, self.global_num_tokens_for_logprob)
+                for col in (
+                    self.global_num_tokens,
+                    self.global_num_tokens_for_logprob,
+                    global_decoding_reqs,
+                )
             )
+        self.max_decoding_reqs = max(global_decoding_reqs)
         self.can_run_decode_cuda_graph = bool(tp0_info_cpu[:, 2].min())
         self.is_extend_in_batch = bool(tp0_info_cpu[:, 3].max())
         self.can_run_prefill_cuda_graph = bool(tp0_info_cpu[:, 6].min())
@@ -772,6 +787,7 @@ def prepare_mlp_sync_batch_raw(
     full_gc_vote: Optional[DPFullGCVote] = None,
     profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
     extension_word: Optional[DPExtensionWord] = None,
+    num_decoding_reqs: int = 0,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -900,6 +916,7 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        num_decoding_reqs=num_decoding_reqs,
     )
 
     if num_dp_ranks == 1:
@@ -960,6 +977,7 @@ def prepare_mlp_sync_batch_raw(
     # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
     # gather: a running batch object outlives its step.
     if local_batch is not None:
+        local_batch.dp_max_decoding_reqs = mlp_sync_info.max_decoding_reqs
         local_batch.dp_step_id = dp_step_id
         # Rebound at every gather too. Only the rank in gather slot 0 keeps the
         # gang's moments; one DP rank has no gang to sum. Under PP a launch's
@@ -1087,7 +1105,9 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def prepare_mlp_sync_batch(
+        self, local_batch: ScheduleBatch, *, num_decoding_reqs: int = 0
+    ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -1122,6 +1142,7 @@ class SchedulerDPAttnAdapter:
             full_gc_vote=full_gc_vote,
             profiler_decode_hold=decode_hold,
             extension_word=extension_word,
+            num_decoding_reqs=num_decoding_reqs,
         )
         if extension_word is not None:
             self.on_extension_word(extension_word)
@@ -1145,6 +1166,8 @@ class SchedulerDPAttnAdapter:
         self,
         batch: Optional[ScheduleBatch],
         need_sync: Optional[bool] = None,
+        *,
+        num_decoding_reqs: int = 0,
     ) -> Optional[ScheduleBatch]:
         """
         Helper to prepare MLP sync batch for DP attention.
@@ -1153,9 +1176,13 @@ class SchedulerDPAttnAdapter:
         Args:
             batch: The batch to process
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
+            num_decoding_reqs: Requests this rank decodes once this step is done;
+                the batch gets the largest across DP ranks (dp_max_decoding_reqs)
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
-            batch = self.prepare_mlp_sync_batch(batch)
+            batch = self.prepare_mlp_sync_batch(
+                batch, num_decoding_reqs=num_decoding_reqs
+            )
         return batch
 
     def maybe_convert_decode_to_extend(

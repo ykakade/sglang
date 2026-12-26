@@ -549,6 +549,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # For DP attention
     is_extend_in_batch: bool = False
+    # Decoding requests on the busiest DP rank once this step is done;
+    # None when no gather across DP ranks set it.
+    dp_max_decoding_reqs: Optional[int] = None
     can_run_decode_cuda_graph: bool = False
     # Rank-consistent EAGLE draft replay gate. Keep it separate so missing
     # draft-only state does not disable target verification or draft extend.
@@ -1592,6 +1595,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=self.dp_prefill_cuda_graph_max_prefix_len,
             is_extend_in_batch=self.is_extend_in_batch,
+            dp_max_decoding_reqs=self.dp_max_decoding_reqs,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
             state_track_metadata=self.state_track_metadata,

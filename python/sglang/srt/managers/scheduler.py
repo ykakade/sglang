@@ -1783,7 +1783,27 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
-    def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+    def _num_decoding_reqs_after(
+        self, *, running_batch: ScheduleBatch, batch: Optional[ScheduleBatch]
+    ) -> int:
+        """Requests this rank decodes once `batch` has run, for the DP-wide
+        --prefill-decode-interval-min-bs check; 0 when that check is off."""
+        if (
+            not self.require_mlp_sync
+            or self.prefill_decode_interval == 0
+            or self.prefill_decode_interval_min_bs == 0
+        ):
+            return 0
+        # A decode batch is the running batch, and a mixed one holds its rows.
+        reqs = set()
+        for b in (running_batch, batch):
+            if b is not None and not b.is_prefill_only:
+                reqs.update(b.reqs)
+        return len(reqs.difference(self.chunked_reqs))
+
+    def _should_defer_prefill(
+        self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch] = None
+    ) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1793,7 +1813,14 @@ class Scheduler(
         # idles the GPU between chunks. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
+        # A prefill on one DP rank stalls decode on all of them, so the busiest
+        # rank decides; every rank reads the same gathered value.
+        num_decoding_reqs = (
+            last_batch.dp_max_decoding_reqs if last_batch is not None else None
+        )
+        if num_decoding_reqs is None:
+            num_decoding_reqs = running_batch.batch_size()
+        if num_decoding_reqs < self.prefill_decode_interval_min_bs or (
             nothing_decodes and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
@@ -1803,8 +1830,8 @@ class Scheduler(
         return True
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
-        # A DP peer below prefill_decode_interval_min_bs does not defer and runs
-        # the delayer's all-gather; join it with nothing to prefill.
+        # Without a gathered dp_max_decoding_reqs, a DP peer below the min batch
+        # size plans a prefill and runs the delayer's all-gather; join it.
         if (
             not self.require_mlp_sync
             or self.prefill_decode_interval_min_bs == 0
@@ -5416,7 +5443,7 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
-        elif self._should_defer_prefill(running_batch):
+        elif self._should_defer_prefill(running_batch, last_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
         else:
@@ -5434,7 +5461,12 @@ class Scheduler(
             # Before merging the new batch into running batch:
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
-            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
+            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                new_batch,
+                num_decoding_reqs=self._num_decoding_reqs_after(
+                    running_batch=running_batch, batch=new_batch
+                ),
+            )
             need_mlp_sync = new_batch is None
 
         if new_batch is not None:
@@ -5454,7 +5486,11 @@ class Scheduler(
 
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync
+            ret,
+            need_sync=need_mlp_sync,
+            num_decoding_reqs=self._num_decoding_reqs_after(
+                running_batch=running_batch, batch=ret
+            ),
         )
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
