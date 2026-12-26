@@ -30,6 +30,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
     _gpu_fabric_clique,
     resolve_physical_device_index,
 )
+from sglang.srt.utils.process import kill_itself_when_parent_died
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,13 @@ def update_environment_variables(envs: Dict[str, str]):
         os.environ[k] = v
 
 
+def _bind_to_probe_lifetime():
+    kill_itself_when_parent_died()
+    # The death signal is not delivered for a parent that died before it was armed.
+    if not mp.parent_process().is_alive():
+        sys.exit(1)
+
+
 def producer(
     batch_src: Sequence[int],
     producer_queue,
@@ -84,6 +92,7 @@ def producer(
     result_queue,
     cuda_visible_devices: Optional[str] = None,
 ):
+    _bind_to_probe_lifetime()
     if cuda_visible_devices is not None:
         update_environment_variables({"CUDA_VISIBLE_DEVICES": cuda_visible_devices})
 
@@ -118,6 +127,7 @@ def consumer(
     result_queue,
     cuda_visible_devices: Optional[str] = None,
 ):
+    _bind_to_probe_lifetime()
     if cuda_visible_devices is not None:
         update_environment_variables({"CUDA_VISIBLE_DEVICES": cuda_visible_devices})
 
@@ -264,6 +274,56 @@ def _gpu_p2p_cache_filename(visible_devices: str) -> str:
     return f"{prefix}sha256-{digest}.json"
 
 
+def _probe_p2p_access(num_dev: int) -> Optional[Dict[str, bool]]:
+    """Probe every GPU pair in a subprocess; None means the probe timed out."""
+    # batch of all pairs of GPUs
+    batch_src, batch_tgt = zip(*product(range(num_dev), repeat=2))
+    timeout = sglang_envs.SGLANG_P2P_CHECK_TIMEOUT.get()
+    # NOTE: we use `subprocess` rather than `multiprocessing` here
+    # because the caller might not have `if __name__ == "__main__":`,
+    # in that case we cannot use spawn method in multiprocessing.
+    # However, `can_actually_p2p` requires spawn method.
+    # The fix is, we use `subprocess` to call the function,
+    # where we have `if __name__ == "__main__":` in this file.
+
+    # use a temporary file to store the result
+    # we don't use the output of the subprocess directly,
+    # because the subprocess might produce logging output
+    with tempfile.NamedTemporaryFile() as output_file:
+        input_bytes = pickle.dumps((batch_src, batch_tgt, output_file.name))
+        try:
+            returned = subprocess.run(
+                [sys.executable, __file__],
+                input=input_bytes,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            logger.warning(
+                "GPU P2P access check did not finish within %.0f s, so P2P is treated "
+                "as unavailable. A GPU may be in a bad state: check dmesg for Xid "
+                "errors. Raise SGLANG_P2P_CHECK_TIMEOUT if the check is only slow, or "
+                "set SGLANG_SKIP_P2P_CHECK=1 to trust the driver's report instead. "
+                "Probe stderr:\n%s",
+                timeout,
+                (e.stderr or b"").decode(errors="replace"),
+            )
+            return None
+        # check if the subprocess is successful
+        try:
+            returned.check_returncode()
+        except Exception as e:
+            # wrap raised exception to provide more information
+            raise RuntimeError(
+                f"Error happened when batch testing "
+                f"peer-to-peer access from {batch_src} to {batch_tgt}:\n"
+                f"{returned.stderr.decode()}"
+            ) from e
+        with open(output_file.name, "rb") as f:
+            result = pickle.load(f)
+    return {f"{i}->{j}": r for i, j, r in zip(batch_src, batch_tgt, result)}
+
+
 def gpu_p2p_access_check(src: int, tgt: int) -> bool:
     """Check if GPU src can access GPU tgt."""
 
@@ -299,49 +359,27 @@ def gpu_p2p_access_check(src: int, tgt: int) -> bool:
             os.makedirs(cache_dir, exist_ok=True)
     from sglang.srt.distributed.parallel_state import get_world_group
 
+    probe_timed_out = False
     if (not is_distributed or get_world_group().local_rank == 0) and (
         not os.path.exists(path)
     ):
         # only the local master process (with local_rank == 0) can
         #  enter this block to calculate the cache
         logger.info("generating GPU P2P access cache in %s", path)
-        cache: Dict[str, bool] = {}
-        ids = list(range(num_dev))
-        # batch of all pairs of GPUs
-        batch_src, batch_tgt = zip(*list(product(ids, ids)))
-        # NOTE: we use `subprocess` rather than `multiprocessing` here
-        # because the caller might not have `if __name__ == "__main__":`,
-        # in that case we cannot use spawn method in multiprocessing.
-        # However, `can_actually_p2p` requires spawn method.
-        # The fix is, we use `subprocess` to call the function,
-        # where we have `if __name__ == "__main__":` in this file.
-
-        # use a temporary file to store the result
-        # we don't use the output of the subprocess directly,
-        # because the subprocess might produce logging output
-        with tempfile.NamedTemporaryFile() as output_file:
-            input_bytes = pickle.dumps((batch_src, batch_tgt, output_file.name))
-            returned = subprocess.run(
-                [sys.executable, __file__], input=input_bytes, capture_output=True
-            )
-            # check if the subprocess is successful
-            try:
-                returned.check_returncode()
-            except Exception as e:
-                # wrap raised exception to provide more information
-                raise RuntimeError(
-                    f"Error happened when batch testing "
-                    f"peer-to-peer access from {batch_src} to {batch_tgt}:\n"
-                    f"{returned.stderr.decode()}"
-                ) from e
-            with open(output_file.name, "rb") as f:
-                result = pickle.load(f)
-        for _i, _j, r in zip(batch_src, batch_tgt, result):
-            cache[f"{_i}->{_j}"] = r
-        with open(path, "w") as f:
-            json.dump(cache, f, indent=4)
+        cache = _probe_p2p_access(num_dev=num_dev)
+        probe_timed_out = cache is None
+        # A hang can be a transient driver fault, so it is never persisted.
+        if not probe_timed_out:
+            with open(path, "w") as f:
+                json.dump(cache, f, indent=4)
     if is_distributed:
-        get_world_group().barrier()
+        # Also the barrier that keeps readers behind the cache write.
+        probe_timed_out = any(get_world_group().all_gather_object(probe_timed_out))
+    if probe_timed_out:
+        _gpu_p2p_access_cache = {
+            f"{i}->{j}": False for i, j in product(range(num_dev), repeat=2)
+        }
+        return False
     logger.info("reading GPU P2P access cache from %s", path)
     with open(path) as f:
         cache = json.load(f)
@@ -548,8 +586,13 @@ def can_use_custom_all_reduce_with_nvlink(
     return full_nvlink
 
 
-if __name__ == "__main__":
+def _probe_main():
+    kill_itself_when_parent_died()
     batch_src, batch_tgt, output_file = pickle.loads(sys.stdin.buffer.read())
     result = can_actually_p2p(batch_src, batch_tgt)
     with open(output_file, "wb") as f:
         f.write(pickle.dumps(result))
+
+
+if __name__ == "__main__":
+    _probe_main()
