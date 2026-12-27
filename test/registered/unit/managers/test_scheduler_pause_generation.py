@@ -39,7 +39,6 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
-    KeyedReqList,
     ListKind,
     move,
 )
@@ -53,6 +52,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import record_weight_version_events
 from sglang.test.scheduler_test_utils import (
+    empty_request_lists,
     idle_sampling_params_pool,
     make_inflight_steps,
 )
@@ -129,9 +129,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.enable_overlap_mlx = False
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
-        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
-        scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        empty_request_lists(scheduler)
+        scheduler._pending_chunked_abort_req = None
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.reqs = []
         scheduler.running_batch.is_empty.return_value = True
@@ -139,7 +138,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.tree_cache = MagicMock()
         scheduler.tree_cache.protected_size.return_value = 0
         scheduler.req_to_token_pool = MagicMock()
-        scheduler.hisparse_coordinator = MagicMock()
         scheduler.inflight_steps = InflightSteps()
         # Support _kv_snap diagnostic logging in patched schedulers
         scheduler.token_to_kv_pool_allocator = MagicMock()
@@ -155,16 +153,12 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 full_evictable_size=0,
             )
         )
-        scheduler.hisparse_coordinator = None
-        scheduler.decode_offload_manager = None
-        scheduler.disagg_prefill_bootstrap_queue = None
-        scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
-        scheduler.disagg_decode_prealloc_queue = None
-        scheduler.disagg_decode_transfer_queue = None
-        scheduler.dllm_config = None
-        scheduler.uocr_runtime = None
         scheduler.server_args = MagicMock()
-        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.enable_continuous_input_polling = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.enable_hicache_storage = False
+        scheduler.enable_lmcache = False
+        scheduler.processed_tokens_counter = 0
         # pause_generation zeros gen_throughput and flushes KV events.
         scheduler.metrics_reporter = MagicMock()
         scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
@@ -422,6 +416,68 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         mock_retract_all.assert_not_called()
         scheduler._add_request_to_queue.assert_not_called()
         self.assertIs(scheduler.chunked_req, chunked_req)
+
+    def _cancel_parked_chunk_then_pause(
+        self, scheduler: Scheduler, chunk: Req
+    ) -> List[str]:
+        """Cancel a chunked request that sits in no batch, then pause with retract.
+        Returns the KV sender aborts and KV releases, in order."""
+        chunk.kv.req_pool_idx = 0
+        move([chunk], scheduler.chunked_reqs)
+        events: List[str] = []
+        chunk.disagg_kv_sender = MagicMock()
+        chunk.disagg_kv_sender.abort.side_effect = lambda: events.append("sender")
+
+        def release(req, *args, **kwargs):
+            events.append(f"kv:{req.rid}")
+            req.kv.req_pool_idx = None
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+            side_effect=release,
+        ):
+            scheduler.abort_request(AbortReq(rid=chunk.rid))
+            scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        return events
+
+    def test_retract_ends_a_cancelled_chunk_and_keeps_the_waiter(self):
+        """Cancelling a long prompt between two of its chunks and then pausing with
+        retract must end that request, not put it back in a full queue where it
+        evicts a live waiter with a 503."""
+        scheduler = self._new_scheduler()
+        scheduler.max_queued_requests = 1
+        scheduler.enable_priority_scheduling = True
+        scheduler.schedule_low_priority_values_first = True
+        waiter = self._make_req("waiter")
+        waiter.priority = 1
+        move([waiter], scheduler.waiting_queue)
+        chunk = self._make_req("chunk")
+        chunk.priority = 0
+
+        events = self._cancel_parked_chunk_then_pause(scheduler, chunk)
+
+        self.assertEqual(list(scheduler.waiting_queue), [waiter])
+        self.assertFalse(waiter.finished())
+        self.assertIsInstance(chunk.finished_reason, FINISH_ABORT)
+        self.assertIsNone(chunk.owner_list)
+        self.assertEqual(events, ["kv:chunk"])
+        aborted = [c.args[1] for c in scheduler.send_abort_output.call_args_list]
+        self.assertEqual(aborted, [chunk])
+
+    def test_retract_disagg_prefill_ends_a_cancelled_chunk(self):
+        """A PD prefill retract keeps a live chunk, but a cancelled one must end
+        with the pause, its KV sender aborted before the KV is freed."""
+        scheduler = self._new_scheduler()
+        get_context().override("test", disaggregation_mode="prefill")
+        scheduler.req_to_metadata_buffer_idx_allocator = MagicMock()
+        chunk = self._make_req("chunk")
+
+        events = self._cancel_parked_chunk_then_pause(scheduler, chunk)
+
+        self.assertEqual(events, ["sender", "kv:chunk"])
+        self.assertIsNone(scheduler.chunked_req)
+        self.assertIsInstance(chunk.finished_reason, FINISH_ABORT)
+        scheduler.send_abort_output.assert_called_once()
 
     def test_pd_decode_retract_includes_transferred_waiting_reqs(self):
         """A transferred request waiting for a running slot holds a request row

@@ -8331,6 +8331,10 @@ class Scheduler(
         holds one `(running_batch, last_batch)` pair per PP micro-batch, none in
         flight. PD prefill keeps the chunked request and a prefill already handed
         to transfer."""
+        # A cancelled chunk must not be re-queued: at the queue limit it would
+        # evict a live waiter.
+        self.process_pending_chunked_abort()
+
         retract_reqs = []
         for running_batch, last_batch in batches:
             retract_reqs += [r for r in running_batch.reqs if not r.finished()]
