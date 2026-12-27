@@ -28,6 +28,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
+from sglang.srt.layers.quantization.utils import CheckpointTensorManifestMixin
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.utils import get_device_capability, is_xpu
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
-class MoeWNA16Config(QuantizationConfig):
+class MoeWNA16Config(CheckpointTensorManifestMixin, QuantizationConfig):
     """Config class for MOE WNA16 (W8A16/W4A16) quantization."""
 
     def __init__(
@@ -179,10 +180,6 @@ class MoeWNA16Config(QuantizationConfig):
 
         return gptq_compatible or awq_compatible
 
-    @property
-    def uses_checkpoint_tensor_manifest(self) -> bool:
-        return self._gptq_config is not None
-
     def _get_gptq_config(self) -> Optional[GPTQConfig | GPTQMarlinConfig]:
         if self._gptq_config is None:
             return None
@@ -195,10 +192,14 @@ class MoeWNA16Config(QuantizationConfig):
     ) -> None:
         if self._gptq_config is not None:
             self._gptq_config.set_checkpoint_tensor_names(tensor_names)
+        else:
+            super().set_checkpoint_tensor_names(tensor_names)
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper) -> None:
         if self._gptq_config is not None:
             self._gptq_config.apply_weight_name_mapper(hf_to_sglang_mapper)
+        else:
+            super().apply_weight_name_mapper(hf_to_sglang_mapper)
 
     def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
         super().update_packed_modules_mapping(mapping)
@@ -218,6 +219,10 @@ class MoeWNA16Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
+        if isinstance(layer, LinearBase) and self.linear_quant_method == "awq":
+            awq_config = AWQConfig.from_config(self.full_config)
+            awq_config.inherit_checkpoint_layout(self)
+            return awq_config.get_quant_method(layer, prefix)
         if is_layer_skipped_quant(prefix, self.modules_to_not_convert):
             if isinstance(layer, FusedMoE):
                 return UnquantizedFusedMoEMethod()
@@ -225,17 +230,6 @@ class MoeWNA16Config(QuantizationConfig):
         elif isinstance(layer, LinearBase):
             if self.linear_quant_method == "gptq":
                 return self._get_gptq_config().get_quant_method(layer, prefix)
-            elif self.linear_quant_method == "awq":
-                awq_config = AWQConfig.from_config(self.full_config)
-                # Keep the mapping models update at init (Gemma 4 K=V layers).
-                if self.packed_modules_mapping:
-                    awq_config.update_packed_modules_mapping(
-                        {
-                            **awq_config.packed_modules_mapping,
-                            **self.packed_modules_mapping,
-                        }
-                    )
-                return awq_config.get_quant_method(layer, prefix)
             else:
                 raise ValueError("moe_wna16 only support gptq and awq.")
         elif isinstance(layer, FusedMoE):

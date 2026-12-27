@@ -16,6 +16,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.utils import declare_fused_shards
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -606,6 +607,20 @@ class Gemma3nDecoderLayer(nn.Module):
         return corrected_predictions
 
 
+def _declare_kv_shared_qkv_shards(
+    config: Gemma3nTextConfig,
+    quant_config: Optional[QuantizationConfig],
+    layers_prefix: str,
+) -> None:
+    # KV-shared layers use only q_proj, and Transformers saves no K/V for them.
+    first_kv_shared_layer = config.num_hidden_layers - config.num_kv_shared_layers
+    scoped = {}
+    for i in range(first_kv_shared_layer, config.num_hidden_layers):
+        attn = f"{layers_prefix}.{i}.self_attn"
+        scoped[f"{attn}.qkv_proj"] = [f"{attn}.q_proj"]
+    declare_fused_shards(quant_config, scoped)
+
+
 class Gemma3nTextModel(PreTrainedModel):
     def __init__(
         self,
@@ -632,6 +647,9 @@ class Gemma3nTextModel(PreTrainedModel):
             eps=config.rms_norm_eps,
         )
 
+        _declare_kv_shared_qkv_shards(
+            config, quant_config, add_prefix("layers", prefix)
+        )
         self.layers = make_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Gemma3nDecoderLayer(

@@ -407,11 +407,7 @@ def _maybe_attach_checkpoint_tensor_names(
     load_config: LoadConfig,
     local_folder: Optional[str] = None,
 ) -> None:
-    if (
-        quant_config is None
-        or not hasattr(quant_config, "set_checkpoint_tensor_names")
-        or not getattr(quant_config, "uses_checkpoint_tensor_manifest", True)
-    ):
+    if quant_config is None or not hasattr(quant_config, "set_checkpoint_tensor_names"):
         return
     local_files_only = (
         huggingface_hub.constants.HF_HUB_OFFLINE

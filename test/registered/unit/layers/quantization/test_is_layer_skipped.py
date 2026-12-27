@@ -1,7 +1,24 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from sglang.srt.layers.quantization.awq.awq import AWQConfig, is_layer_skipped_awq
+from transformers import Gemma3nTextConfig, Gemma4TextConfig, PretrainedConfig
+
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.quantization.awq.awq import (
+    AWQConfig,
+    AWQLinearMethod,
+    AWQMarlinConfig,
+    is_layer_skipped_awq,
+)
+from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.model_loader.weight_utils import get_quant_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -277,6 +294,242 @@ class TestIsLayerSkippedAWQ(CustomTestCase):
             _skipped(prefix, not_convert, {"xy_proj": ["x_proj", "y_proj"]})
         )
         self.assertFalse(_skipped(prefix, not_convert))
+
+
+def _manifest_config(tensor_names, modules_to_not_convert=(), mapping=None):
+    config = _awq_config(list(modules_to_not_convert), mapping)
+    config.set_checkpoint_tensor_names(tensor_names)
+    return config
+
+
+def _config_skips(config, prefix):
+    return is_layer_skipped_awq(
+        prefix,
+        modules_to_not_convert=config.modules_to_not_convert,
+        quant_config=config,
+    )
+
+
+def _shard_names(parent, dense=(), quantized=()):
+    return [f"{parent}.{s}.weight" for s in dense] + [
+        f"{parent}.{s}.{suffix}"
+        for s in quantized
+        for suffix in ("qweight", "qzeros", "scales")
+    ]
+
+
+class TestIsLayerSkippedAWQManifest(CustomTestCase):
+    def test_checkpoint_tensors_override_the_list(self):
+        """The stored precision decides, whatever modules_to_not_convert says."""
+        attn = "model.layers.3.self_attn"
+        mlp = "model.layers.3.mlp"
+        config = _manifest_config(
+            _shard_names(attn, ["q_proj", "k_proj", "v_proj"], ["o_proj"])
+            + _shard_names(mlp, ["down_proj"], ["gate_proj", "up_proj"]),
+            ["o_proj", "gate_proj"],
+        )
+        self.assertTrue(_config_skips(config, f"{attn}.qkv_proj"))
+        self.assertFalse(_config_skips(config, f"{attn}.o_proj"))
+        self.assertTrue(_config_skips(config, f"{mlp}.down_proj"))
+        self.assertFalse(_config_skips(config, f"{mlp}.gate_up_proj"))
+
+    def test_names_absent_from_the_checkpoint_follow_the_list(self):
+        config = _manifest_config(
+            _shard_names("model.layers.0.self_attn", quantized=["o_proj"]),
+            QWEN3_6_AWQ_NOT_CONVERT,
+        )
+        prefix = f"{QWEN3_6_LAYER_PREFIX}.self_attn"
+        self.assertTrue(_config_skips(config, f"{prefix}.qkv_proj"))
+        self.assertFalse(_config_skips(config, f"{prefix}.o_proj"))
+
+    def test_mixed_precision_shards_raise(self):
+        attn = "model.layers.3.self_attn"
+        config = _manifest_config(_shard_names(attn, ["v_proj"], ["q_proj", "k_proj"]))
+        with self.assertRaisesRegex(ValueError, "same precision"):
+            _config_skips(config, f"{attn}.qkv_proj")
+
+    def test_missing_shard_raises(self):
+        attn = "model.layers.3.self_attn"
+        for precision in ("dense", "quantized"):
+            with self.subTest(precision=precision):
+                names = _shard_names(attn, **{precision: ["q_proj", "k_proj"]})
+                with self.assertRaisesRegex(ValueError, "missing shards"):
+                    _config_skips(_manifest_config(names), f"{attn}.qkv_proj")
+
+    def test_qwen2_5_vl_vision_qkv_is_one_tensor(self):
+        """Vision attn.qkv decides for itself while text qkv follows q/k/v."""
+        from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
+
+        text = "model.layers.0.self_attn"
+        config = _manifest_config(
+            _shard_names(text, quantized=["q_proj", "k_proj", "v_proj"])
+            + ["visual.blocks.0.attn.qkv.weight"],
+            mapping=Qwen2_5_VLForConditionalGeneration.packed_modules_mapping,
+        )
+        config.apply_weight_name_mapper(
+            Qwen2_5_VLForConditionalGeneration.hf_to_sglang_mapper
+        )
+        self.assertTrue(_config_skips(config, "visual.blocks.0.attn.qkv_proj"))
+        self.assertFalse(_config_skips(config, f"{text}.qkv_proj"))
+
+    def test_gemma4_partial_qkv_layers(self):
+        """K=V layers ship no v_proj and KV-shared layers only need q_proj."""
+        from sglang.srt.models.gemma4_causal import (
+            Gemma4ForCausalLM,
+            _declare_partial_qkv_shards,
+        )
+
+        text_config = Gemma4TextConfig(
+            num_hidden_layers=4,
+            layer_types=[
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            num_kv_shared_layers=1,
+            attention_k_eq_v=True,
+        )
+        shipped = {1: ["q_proj", "k_proj"], 3: ["q_proj"]}
+        for precision in ("dense", "quantized"):
+            names = [
+                name
+                for i, shards in shipped.items()
+                for name in _shard_names(
+                    f"model.language_model.layers.{i}.self_attn", **{precision: shards}
+                )
+            ] + _shard_names(
+                "model.language_model.layers.2.self_attn",
+                **{precision: ["q_proj", "k_proj"]},
+            )
+            for layers in ("model.layers", "language_model.layers"):
+                with self.subTest(precision=precision, layers=layers):
+                    config = _manifest_config(
+                        names, mapping=Gemma4ForCausalLM.packed_modules_mapping
+                    )
+                    _declare_partial_qkv_shards(text_config, config, layers)
+                    for i in shipped:
+                        self.assertEqual(
+                            _config_skips(config, f"{layers}.{i}.self_attn.qkv_proj"),
+                            precision == "dense",
+                        )
+                    # A sliding layer has its own V, so its absence is an error.
+                    with self.assertRaisesRegex(ValueError, "missing shards"):
+                        _config_skips(config, f"{layers}.2.self_attn.qkv_proj")
+
+    def test_gemma3n_kv_shared_layers(self):
+        """Transformers saves no k_proj or v_proj for KV-shared layers."""
+        from sglang.srt.models.gemma3n_causal import (
+            Gemma3nForCausalLM,
+            _declare_kv_shared_qkv_shards,
+        )
+
+        text_config = Gemma3nTextConfig(num_hidden_layers=20, num_kv_shared_layers=5)
+        attn = "model.language_model.layers.{}.self_attn"
+        config = _manifest_config(
+            _shard_names(attn.format(14), quantized=["q_proj"])
+            + _shard_names(attn.format(15), quantized=["q_proj"]),
+            mapping=Gemma3nForCausalLM.packed_modules_mapping,
+        )
+        _declare_kv_shared_qkv_shards(text_config, config, "language_model.layers")
+        self.assertFalse(
+            _config_skips(config, "language_model.layers.15.self_attn.qkv_proj")
+        )
+        with self.assertRaisesRegex(ValueError, "missing shards"):
+            _config_skips(config, "language_model.layers.14.self_attn.qkv_proj")
+
+    def test_moe_wna16_dense_linears_use_the_manifest(self):
+        """The per-layer AWQConfig keeps the manifest and the declared shards."""
+        with patch(
+            "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
+            return_value=(8, 0),
+        ):
+            config = MoeWNA16Config.from_config(
+                {
+                    "quant_method": "awq",
+                    "bits": 4,
+                    "group_size": 128,
+                    "zero_point": True,
+                    # Names the MoE router, not the dense MLP's gate_proj.
+                    "modules_to_not_convert": ["mlp.gate"],
+                }
+            )
+        attn, mlp = "model.layers.0.self_attn", "model.layers.0.mlp"
+        config.set_checkpoint_tensor_names(
+            _shard_names(attn, dense=["q_proj", "k_proj"])
+            + _shard_names(mlp, quantized=["gate_proj", "up_proj"])
+        )
+        config.update_packed_modules_mapping(
+            {f"{attn}.qkv_proj": [f"{attn}.q_proj", f"{attn}.k_proj"]}
+        )
+        layer = LinearBase(128, 128)
+        self.assertIsInstance(
+            config.get_quant_method(layer, f"{attn}.qkv_proj"), UnquantizedLinearMethod
+        )
+        with patch(
+            "sglang.srt.layers.quantization.awq.awq.AWQLinearScheme",
+            return_value=SimpleNamespace(),
+        ):
+            self.assertIsInstance(
+                config.get_quant_method(layer, f"{mlp}.gate_up_proj"), AWQLinearMethod
+            )
+
+    def test_awq_marlin_fallback_uses_the_manifest(self):
+        """A layer Marlin cannot serve keeps its declared shards in plain AWQ."""
+        attn = "model.layers.0.self_attn"
+        with patch("sglang.srt.layers.quantization.awq.awq.verify_marlin_supported"):
+            config = AWQMarlinConfig.from_config(
+                {"bits": 4, "group_size": 128, "zero_point": True}
+            )
+        config.set_checkpoint_tensor_names(
+            _shard_names(attn, quantized=["q_proj", "k_proj"])
+        )
+        config.update_packed_modules_mapping(
+            {f"{attn}.qkv_proj": [f"{attn}.q_proj", f"{attn}.k_proj"]}
+        )
+        with (
+            patch(
+                "sglang.srt.layers.quantization.awq.awq.check_marlin_supports_layer",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.awq.awq.AWQLinearScheme",
+                return_value=SimpleNamespace(),
+            ),
+        ):
+            method = config.get_quant_method(LinearBase(128, 128), f"{attn}.qkv_proj")
+        self.assertIsInstance(method, AWQLinearMethod)
+        self.assertIsInstance(method.quant_config, AWQConfig)
+
+    def test_get_quant_config_reads_the_safetensors_index(self):
+        attn = "model.layers.0.self_attn"
+        names = _shard_names(attn, ["q_proj", "k_proj", "v_proj"], ["o_proj"])
+        with tempfile.TemporaryDirectory() as model_path:
+            Path(model_path, "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": dict.fromkeys(names, "model.safetensors")}),
+                encoding="utf-8",
+            )
+            quant_config = get_quant_config(
+                SimpleNamespace(
+                    quantization="awq",
+                    hf_config=PretrainedConfig(
+                        quantization_config={
+                            "quant_method": "awq",
+                            "bits": 4,
+                            "group_size": 128,
+                            "zero_point": True,
+                        }
+                    ),
+                    model_path=model_path,
+                    revision=None,
+                    is_draft_model=False,
+                    is_draft_quantization_explicit=False,
+                ),
+                LoadConfig(),
+                {},
+            )
+        self.assertTrue(_config_skips(quant_config, f"{attn}.qkv_proj"))
+        self.assertFalse(_config_skips(quant_config, f"{attn}.o_proj"))
 
 
 if __name__ == "__main__":

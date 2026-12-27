@@ -8,7 +8,18 @@ import re
 from copy import deepcopy
 from fractions import Fraction
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import numpy
 import torch
@@ -18,6 +29,7 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 def get_scalar_types():
@@ -79,6 +91,139 @@ def reads_scoped_fused_shards(quant_config: Optional[QuantizationConfig]) -> boo
     if isinstance(quant_config, MoeWNA16Config):
         return quant_config.linear_quant_method == "awq"
     return isinstance(quant_config, (AWQConfig, AWQMarlinConfig, AutoRoundConfig))
+
+
+def declare_fused_shards(
+    quant_config: Optional[QuantizationConfig], shards: Mapping[str, List[str]]
+) -> None:
+    """Register the shards of layers that store fewer than the model's mapping lists.
+
+    Keys and shards are full module paths.
+    """
+    if quant_config is None or not reads_scoped_fused_shards(quant_config):
+        return
+    # Scoped keys first: AutoRound takes the first key found in the layer name.
+    quant_config.update_packed_modules_mapping(
+        {**shards, **quant_config.packed_modules_mapping}
+    )
+
+
+def canonicalize_module_prefix(name: str) -> str:
+    """Normalize checkpoint and runtime wrapper prefixes without conflating MTP."""
+    name = name.lstrip(".").replace(".self_attn.", ".")
+    for wrapper in (
+        "model.language_model.",
+        "language_model.model.",
+        "language_model.",
+        "model.",
+    ):
+        if name.startswith(wrapper):
+            return name.removeprefix(wrapper)
+    return name
+
+
+class CheckpointTensorManifest:
+    """Immutable index of dense vs GPTQ/AWQ-quantized checkpoint modules.
+
+    ``__deepcopy__`` returns ``self`` in O(1) because ``get_linear_quant_method``
+    deep-copies the quantization config once per linear layer.
+    """
+
+    def __init__(
+        self,
+        weight_modules: Iterable[str],
+        qweight_modules: Iterable[str],
+    ) -> None:
+        self.weight_modules = frozenset(m.lstrip(".") for m in weight_modules if m)
+        self.qweight_modules = frozenset(m.lstrip(".") for m in qweight_modules if m)
+        self.canon_weight_modules = frozenset(
+            canonicalize_module_prefix(m) for m in self.weight_modules
+        )
+        self.canon_qweight_modules = frozenset(
+            canonicalize_module_prefix(m) for m in self.qweight_modules
+        )
+
+    @classmethod
+    def from_tensor_names(cls, tensor_names: Iterable[str]) -> CheckpointTensorManifest:
+        weight_modules: Set[str] = set()
+        qweight_modules: Set[str] = set()
+        for name in tensor_names:
+            if name.endswith(".weight"):
+                weight_modules.add(name.removesuffix(".weight"))
+            elif name.endswith(".qweight"):
+                qweight_modules.add(name.removesuffix(".qweight"))
+        return cls(weight_modules, qweight_modules)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> CheckpointTensorManifest:
+        return self
+
+    def with_weight_name_mapper(
+        self, hf_to_sglang_mapper: WeightsMapper
+    ) -> CheckpointTensorManifest:
+        def _map_set(modules: frozenset[str]) -> Set[str]:
+            mapped_set = set(modules)
+            for mod in modules:
+                mapped = hf_to_sglang_mapper._map_name(f"{mod}.weight")
+                if mapped is not None and mapped.endswith(".weight"):
+                    mapped_set.add(mapped.removesuffix(".weight"))
+            return mapped_set
+
+        return CheckpointTensorManifest(
+            _map_set(self.weight_modules),
+            _map_set(self.qweight_modules),
+        )
+
+    def classify_module(self, target: str) -> Optional[str]:
+        raw_target = target.lstrip(".")
+        has_dense = raw_target in self.weight_modules
+        has_quant = raw_target in self.qweight_modules
+        if has_dense and has_quant:
+            raise ValueError(
+                f"Checkpoint contains both dense '.weight' and quantized "
+                f"'.qweight' tensors for '{target}'."
+            )
+        if has_quant:
+            return "quantized"
+        if has_dense:
+            return "dense"
+
+        canon = canonicalize_module_prefix(raw_target)
+        has_dense = canon in self.canon_weight_modules
+        has_quant = canon in self.canon_qweight_modules
+        if has_dense and has_quant:
+            raise ValueError(
+                f"Checkpoint contains both dense '.weight' and quantized "
+                f"'.qweight' tensors for '{target}'."
+            )
+        if has_quant:
+            return "quantized"
+        if has_dense:
+            return "dense"
+        return None
+
+
+class CheckpointTensorManifestMixin:
+    """Lets a config read each module's precision from the checkpoint's tensor names."""
+
+    _checkpoint_tensor_manifest: Optional[CheckpointTensorManifest] = None
+
+    def set_checkpoint_tensor_names(
+        self, tensor_names: Optional[Iterable[str]]
+    ) -> None:
+        if tensor_names is None:
+            self._checkpoint_tensor_manifest = None
+        else:
+            self._checkpoint_tensor_manifest = (
+                CheckpointTensorManifest.from_tensor_names(tensor_names)
+            )
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper) -> None:
+        if self._checkpoint_tensor_manifest is not None:
+            self._checkpoint_tensor_manifest = (
+                self._checkpoint_tensor_manifest.with_weight_name_mapper(
+                    hf_to_sglang_mapper
+                )
+            )
 
 
 # GPTQ dynamic negative rules reference checkpoint-side shard names, including

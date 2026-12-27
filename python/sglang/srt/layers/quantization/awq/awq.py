@@ -24,6 +24,8 @@ from sglang.srt.layers.quantization.marlin_utils import (
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
     _FALLBACK_FUSED_SHARDS,
+    CheckpointTensorManifest,
+    CheckpointTensorManifestMixin,
     get_scalar_types,
 )
 
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
+    from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
 
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
@@ -118,13 +121,45 @@ def _fused_layer_shard_paths(
     return [parent + shard for shard in shards]
 
 
+def _checkpoint_layer_state(
+    manifest: CheckpointTensorManifest,
+    prefix: str,
+    shard_paths: Optional[List[str]],
+) -> Optional[str]:
+    # None = the checkpoint has no tensors under these names.
+    state = manifest.classify_module(prefix)
+    if state is not None or not shard_paths:
+        return state
+
+    shard_states = {path: manifest.classify_module(path) for path in shard_paths}
+    present = {state for state in shard_states.values() if state is not None}
+    if len(present) > 1:
+        raise ValueError(
+            f"The AWQ checkpoint mixes dense and quantized shards in the fused "
+            f"layer {prefix} ({shard_states}). All shards of a fused layer must "
+            "have the same precision."
+        )
+    if present and None in shard_states.values():
+        raise ValueError(
+            f"The AWQ checkpoint is missing shards of the fused layer {prefix} "
+            f"({shard_states})."
+        )
+    return present.pop() if present else None
+
+
 def is_layer_skipped_awq(
     prefix: str,
     *,
     modules_to_not_convert: List[str],
-    quant_config: QuantizationConfig,
+    quant_config: AWQConfig | AWQMarlinConfig,
 ) -> bool:
     shard_paths = _fused_layer_shard_paths(quant_config, prefix)
+    manifest = quant_config._checkpoint_tensor_manifest
+    if manifest is not None:
+        state = _checkpoint_layer_state(manifest, prefix, shard_paths)
+        if state is not None:
+            return state == "dense"
+
     # A mapping back to the layer itself (ChatGLM's dense_h_to_4h) is one
     # tensor: keep AutoAWQ's plain substring match, so "mlp.dense_" covers it.
     if not shard_paths or shard_paths == [prefix]:
@@ -154,7 +189,7 @@ def is_layer_skipped_awq(
     return False
 
 
-class AWQConfig(QuantizationConfig):
+class AWQConfig(CheckpointTensorManifestMixin, QuantizationConfig):
     """Config class for AWQ.
 
     Reference: https://arxiv.org/abs/2306.00978
@@ -228,6 +263,16 @@ class AWQConfig(QuantizationConfig):
             cls.get_from_keys_or(config, ["packed_modules_mapping"], None) or {}
         )
         return quant_config
+
+    def inherit_checkpoint_layout(
+        self, source: AWQMarlinConfig | MoeWNA16Config
+    ) -> None:
+        # Models update the mapping at init (Gemma 4 K=V layers), so full_config
+        # alone does not carry it.
+        self.update_packed_modules_mapping(
+            {**self.packed_modules_mapping, **source.packed_modules_mapping}
+        )
+        self._checkpoint_tensor_manifest = source._checkpoint_tensor_manifest
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -405,7 +450,7 @@ class AWQXPUConfig(AWQConfig):
         return AWQXPULinearScheme(self)
 
 
-class AWQMarlinConfig(QuantizationConfig):
+class AWQMarlinConfig(CheckpointTensorManifestMixin, QuantizationConfig):
     """Config class for AWQ Marlin"""
 
     # num_bits -> type
@@ -541,9 +586,9 @@ class AWQMarlinConfig(QuantizationConfig):
                     "Layer '%s' is not supported by AWQMarlin. Falling back to unoptimized AWQ kernels.",  # noqa: E501
                     prefix,
                 )
-                return AWQConfig.from_config(self.full_config).get_quant_method(
-                    layer, prefix
-                )
+                awq_config = AWQConfig.from_config(self.full_config)
+                awq_config.inherit_checkpoint_layout(self)
+                return awq_config.get_quant_method(layer, prefix)
             layer.scheme = self.get_linear_scheme(layer)
             return AWQLinearMethod(self)
         elif isinstance(layer, FusedMoE):
