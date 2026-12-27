@@ -1143,6 +1143,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             kv_size if swa_dtype is None else torch._utils._element_size(swa_dtype)
         )
         tp_size = get_parallel().attn_tp_size
+        dcp_size = get_parallel().attn_dcp_size
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
@@ -1158,6 +1159,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._sliding_window_size = kvc.sliding_window_size
         self._page_size = kvc.page_size
         self._enable_unified_memory = get_memory().enable_unified_memory
+
+        # KVCacheConfigurator._build_hybrid_swa_kv_pool replicates KV heads over
+        # DCP in both sub-pools, except in a window sub-pool with its own geometry.
+        full_kv_heads = model_config.get_num_kv_heads(tp_size, dcp_size)
+        swa_kv_heads = model_config.get_swa_num_kv_heads(
+            tp_size, 1 if model_config.is_hybrid_swa_compress else dcp_size
+        )
+        full_head_elements = model_config.head_dim + model_config.v_head_dim
+        swa_head_elements = model_config.swa_head_dim + model_config.swa_v_head_dim
 
         if model_config.attention_arch == AttentionArch.MLA:
             # MLA pool sizing uses latent dimensions rather than MHA heads.
@@ -1187,12 +1197,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
             self._swa_per_token = swa_kv_elements * kv_size
         else:
-            full_kv_elements = model_config.get_num_kv_heads(tp_size) * (
-                model_config.head_dim + model_config.v_head_dim
-            )
-            swa_kv_elements = model_config.get_swa_num_kv_heads(tp_size) * (
-                model_config.swa_head_dim + model_config.swa_v_head_dim
-            )
+            full_kv_elements = full_kv_heads * full_head_elements
+            swa_kv_elements = swa_kv_heads * swa_head_elements
             # Full layer per-token memory (bytes)
             self._full_per_token = full_kv_elements * kv_size
 
@@ -1203,12 +1209,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
             self._full_per_token += (
-                model_config.get_num_kv_heads(tp_size)
-                * (model_config.head_dim + model_config.v_head_dim)
+                full_kv_heads * full_head_elements
             ) // scale_block_size
             self._swa_per_token += (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
+                swa_kv_heads * swa_head_elements
             ) // scale_block_size
         self._full_dequant_per_token = self._swa_dequant_per_token = 0
         if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
@@ -1217,15 +1221,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             bf16_size = torch._utils._element_size(torch.bfloat16)
             if self._full_layers_num:
                 self._full_dequant_per_token = (
-                    model_config.get_num_kv_heads(tp_size)
-                    * (model_config.head_dim + model_config.v_head_dim)
-                    * bf16_size
+                    full_kv_heads * full_head_elements * bf16_size
                 )
-            self._swa_dequant_per_token = (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * bf16_size
-            )
+            self._swa_dequant_per_token = swa_kv_heads * swa_head_elements * bf16_size
 
         # Draft rows are priced at the draft's own KV dtype, set below. It is
         # the cache dtype unless --speculative-draft-kv-cache-dtype changes it:
@@ -1280,14 +1278,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 # A draft with its own checkpoint brings its own head geometry.
                 draft_full_kv_elements = full_kv_elements
                 draft_swa_kv_elements = swa_kv_elements
-                draft_model_config = getattr(
-                    kvc.spec_aux_config, "draft_model_config", None
+                draft_model_config = (
+                    getattr(kvc.spec_aux_config, "draft_model_config", None)
+                    or model_config
                 )
                 if (
-                    draft_model_config is not None
-                    and draft_model_config.attention_arch != AttentionArch.MLA
+                    draft_model_config.attention_arch != AttentionArch.MLA
                     and model_config.attention_arch != AttentionArch.MLA
                 ):
+                    # Drafts never replicate their heads over DCP.
                     draft_full_kv_elements = draft_model_config.get_num_kv_heads(
                         tp_size
                     ) * (draft_model_config.head_dim + draft_model_config.v_head_dim)
@@ -1303,6 +1302,29 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._draft_swa_per_token += (
                     draft_swa_kv_elements * draft_kv_size - swa_kv_elements * kv_size
                 )
+                if self.kv_cache_dtype_str == "mxfp8":
+                    self._draft_full_per_token += (
+                        draft_full_kv_elements - full_kv_elements
+                    ) // scale_block_size
+                    self._draft_swa_per_token += (
+                        draft_swa_kv_elements - swa_kv_elements
+                    ) // scale_block_size
+                if dcp_size > 1:
+                    from sglang.srt.mem_cache.kv_cache_configurator import (
+                        draft_loc_space_scale,
+                    )
+
+                    # Draft pools hold this many rows per target row
+                    # (KVCacheConfigurator.loc_space_scale).
+                    draft_rows_per_token = draft_loc_space_scale(
+                        hf_config=draft_model_config.hf_config,
+                        use_mla_backend=(
+                            draft_model_config.attention_arch == AttentionArch.MLA
+                        ),
+                        dcp_size=dcp_size,
+                    )
+                    self._draft_full_per_token *= draft_rows_per_token
+                    self._draft_swa_per_token *= draft_rows_per_token
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
         self._fused_full_entry = kvc.fused_entry_bytes("full")

@@ -669,6 +669,137 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
         )
 
 
+def _sharded_heads(total):
+    def heads(tp_size, dcp_size=1):
+        return max(1, total // (tp_size // dcp_size))
+
+    return heads
+
+
+class TestHybridSWADcpSizing(CustomTestCase):
+    """Hybrid-SWA pools must fit their budget when DCP replicates KV heads."""
+
+    TP_SIZE = 4
+    FULL_LAYERS = 2
+    SWA_LAYERS = 3
+    ROW_BYTES = (64 + 64) * KV_SIZE  # K and V, per head
+    AVAILABLE = 10_000_000
+
+    def _make_runner(self, *, total_heads=8, total_swa_heads=8):
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(self.FULL_LAYERS)),
+            swa_attention_layer_ids=list(
+                range(self.FULL_LAYERS, self.FULL_LAYERS + self.SWA_LAYERS)
+            ),
+        )
+        mr.model_config.get_num_kv_heads = _sharded_heads(total_heads)
+        mr.model_config.get_swa_num_kv_heads = _sharded_heads(total_swa_heads)
+        return mr
+
+    @contextlib.contextmanager
+    def _env(self, dcp_size):
+        with (
+            mock_cpu_env(tp_size=self.TP_SIZE),
+            get_parallel().override(attn_dcp_size=dcp_size),
+        ):
+            yield
+
+    def _assert_fills_budget(self, used):
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_allocated_pools_fit_the_budget(self):
+        """The builder must not allocate more than the budget it was sized for,
+        also when the window layers have their own, unreplicated head geometry."""
+        import torch
+
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        for dcp_size, own_swa_geometry in ((1, False), (2, False), (2, True)):
+            with (
+                self.subTest(dcp_size=dcp_size, own_swa_geometry=own_swa_geometry),
+                self._env(dcp_size),
+            ):
+                total_swa_heads = 16 if own_swa_geometry else 8
+                mr = self._make_runner(total_swa_heads=total_swa_heads)
+                mc = mr.model_config
+                mc.is_hybrid_swa_compress = own_swa_geometry
+                mc.hf_text_config = SimpleNamespace(
+                    swa_num_key_value_heads=total_swa_heads
+                )
+                config = _make_configurator(mr).calculate_pool_sizes(
+                    self.AVAILABLE, page_size=1
+                )
+
+                mr.is_hybrid_swa_compress = own_swa_geometry
+                mr.draft_swa_full_capacity = False
+                mr.post_capture_kv_active = False
+                mr.pool_page_size = 1
+                mr.kv_cache_dtype = torch.bfloat16
+                mr.kv_cache_dtype_str = "auto"
+                mr._kv_cache_dtype_skip_layers_swa_dtype.return_value = None
+                mr.device = "cpu"
+                pool = KVCacheConfigurator._build_hybrid_swa_kv_pool(
+                    mr,
+                    full_max_total_num_tokens=config.full_max_total_num_tokens,
+                    swa_max_total_num_tokens=config.swa_max_total_num_tokens,
+                    mha_pool_class=MHATokenToKVPool,
+                )
+                # The pools add a constant padding page, outside the token budget.
+                self._assert_fills_budget(
+                    sum(
+                        sum(sub_pool.get_kv_size_bytes())
+                        * sub_pool.size
+                        // (sub_pool.size + 1)
+                        for sub_pool in (pool.full_kv_pool, pool.swa_kv_pool)
+                    )
+                )
+
+    def test_draft_rows_span_the_widened_ids(self):
+        """Under DCP an EAGLE draft pool holds ``dcp_size`` rows per target row,
+        with unreplicated heads; each rank keeps one head when there are too few."""
+        own_checkpoint = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLMEagle3"]),
+            get_num_kv_heads=_sharded_heads(16),
+            get_swa_num_kv_heads=_sharded_heads(16),
+            head_dim=64,
+            v_head_dim=64,
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+        )
+        dcp_size = 2
+        for total_heads, draft_config, target_heads, draft_heads in (
+            (8, own_checkpoint, 4, 4),
+            (1, None, 1, 1),
+        ):
+            with (
+                self.subTest(total_heads=total_heads),
+                self._env(dcp_size),
+            ):
+                mr = self._make_runner(
+                    total_heads=total_heads, total_swa_heads=total_heads
+                )
+                mr.spec_algorithm.is_eagle.return_value = True
+                mr.spec_algorithm.is_none.return_value = False
+                mr.spec_aux_config.eagle_draft_num_layers = 3
+                mr.spec_aux_config.eagle_draft_swa_num_layers = 2
+                mr.spec_aux_config.draft_model_config = draft_config
+                config = _make_configurator(mr).calculate_pool_sizes(
+                    self.AVAILABLE, page_size=1
+                )
+                full_rows = config.full_max_total_num_tokens
+                swa_rows = config.swa_max_total_num_tokens
+                target = target_heads * (
+                    full_rows * self.FULL_LAYERS + swa_rows * self.SWA_LAYERS
+                )
+                draft = draft_heads * dcp_size * (full_rows * 1 + swa_rows * 2)
+                self._assert_fills_budget((target + draft) * self.ROW_BYTES)
+
+
 class TestPerWorkerRequestSplit(CustomTestCase):
     """A --max-running-requests cap below the attention DP size must still leave
     every worker one request slot, not zero."""
